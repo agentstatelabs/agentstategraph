@@ -56,11 +56,19 @@ pub struct CallContext {
     /// The host's id for the request, carried for correlation. Nothing
     /// stores it on a commit.
     pub request_id: Option<String>,
+    /// The groups the host has verified the principal belongs to, for an
+    /// authorizer to judge by (DESIGN.md Plan F t-004). Nothing stores them
+    /// on a commit.
+    pub groups: Vec<String>,
+    /// Attributes of the caller the host has verified (a role, a tier, a
+    /// team), for an authorizer to judge by. Nothing stores them on a
+    /// commit.
+    pub attributes: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 impl CallContext {
     /// A context for `agent_id`, authorizing itself, with no delegation,
-    /// device, namespace, session, epoch or request id.
+    /// device, namespace, session, epoch, request id, groups or attributes.
     pub fn new(agent_id: impl Into<AgentId>) -> Self {
         Self {
             agent_id: agent_id.into(),
@@ -71,6 +79,8 @@ impl CallContext {
             session: None,
             epoch: None,
             request_id: None,
+            groups: Vec::new(),
+            attributes: std::collections::BTreeMap::new(),
         }
     }
 
@@ -113,6 +123,22 @@ impl CallContext {
     /// Set the host's id for the request.
     pub fn with_request_id(mut self, request_id: impl Into<String>) -> Self {
         self.request_id = Some(request_id.into());
+        self
+    }
+
+    /// Set the groups the principal belongs to.
+    pub fn with_groups<I, S>(mut self, groups: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.groups = groups.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Set one attribute of the caller, replacing any of the same name.
+    pub fn with_attribute(mut self, name: impl Into<String>, value: serde_json::Value) -> Self {
+        self.attributes.insert(name.into(), value);
         self
     }
 
@@ -237,6 +263,7 @@ mod tests {
             (ctx.namespace, ctx.session, ctx.epoch, ctx.request_id),
             (None, None, None, None)
         );
+        assert!(ctx.groups.is_empty() && ctx.attributes.is_empty());
     }
 
     #[test]

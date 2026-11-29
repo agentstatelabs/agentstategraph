@@ -170,6 +170,20 @@ pub trait ExternalEvaluator: Send + Sync {
         action: &str,
         agent_id: &str,
     ) -> Result<Decision, ExternalError>;
+
+    /// [`Self::evaluate`] for a caller the host has verified: its agent,
+    /// the principal it acts for, and that principal's groups and
+    /// attributes (DESIGN.md Plan F t-004). A runner whose engine can use
+    /// them overrides this; the default passes the agent id alone.
+    fn evaluate_as(
+        &self,
+        source: &EvaluatorSource,
+        situation: &Situation,
+        action: &str,
+        caller: &agentstategraph::CallContext,
+    ) -> Result<Decision, ExternalError> {
+        self.evaluate(source, situation, action, &caller.agent_id)
+    }
 }
 
 /// Registry of installed external evaluators.

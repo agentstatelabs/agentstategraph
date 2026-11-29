@@ -18,7 +18,10 @@
 //!
 //! # What this crate is NOT
 //!
-//! - Not an enforcement layer (soft model — see POLICY_V1.md §11)
+//! - Not an enforcement layer (soft model — see POLICY_V1.md §11), except
+//!   for scoped calls: [`PolicyAuthorizer`] makes the store's policies
+//!   decide every call a guarded repository's handles make (DESIGN.md Plan
+//!   F t-004)
 //! - Not a Rego/Cedar clone (the selector is a minimal DSL; external
 //!   policy engines are a future escape hatch)
 //! - Not an MCP tool or CLI — those belong to consumers
@@ -38,6 +41,7 @@
 //! let _ = store.evaluate("main", &Situation::new(), "restart_pod", "agent-1");
 //! ```
 
+pub mod authorizer;
 pub mod error;
 pub mod evaluator;
 pub mod external;
@@ -47,6 +51,7 @@ pub mod store;
 pub mod types;
 pub mod verifier;
 
+pub use authorizer::PolicyAuthorizer;
 pub use error::PolicyError;
 pub use external::{ExternalError, ExternalEvaluator, ExternalEvaluatorRegistry};
 pub use selector::{Selector, Situation};

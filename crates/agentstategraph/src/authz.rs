@@ -23,9 +23,12 @@
 //! 1. **Delegation.** The context's delegation must still hold
 //!    ([`CallContext::check_delegation`]).
 //! 2. **Built-in rules.** Writes under `/_meta` need a `Migrate` intent, as
-//!    do reads under `/_meta/_secret`. The control refs (`_control…`) are
-//!    refused to every operation, and the tracking refs (`remotes/…`) to
-//!    writes. These rules hold whatever the authorizer says.
+//!    do reads under `/_meta/_secret`. Writes under `/policies` are refused,
+//!    whatever the intent: policies change only through the policy store
+//!    (and a handle's view refuses any commit that changes them). The
+//!    control refs (`_control…`) are refused to every operation, and the
+//!    tracking refs (`remotes/…`) to writes. These rules hold whatever the
+//!    authorizer says.
 //! 3. **The authorizer**, given the action and target.
 //! 4. **The decision is recorded** before the operation runs. Under
 //!    [`AuditMode::Required`], the default, an allowed operation whose
@@ -40,7 +43,7 @@ use agentstategraph_core::{IntentCategory, Namespace, ObjectId};
 use chrono::{DateTime, Utc};
 
 use crate::context::CallContext;
-use crate::repo::{META_PATH_PREFIX, META_SECRET_PREFIX, RepoError, Repository};
+use crate::repo::{META_PATH_PREFIX, META_SECRET_PREFIX, POLICIES_PATH, RepoError, Repository};
 use crate::scoped::ScopedRepo;
 
 // ---------------------------------------------------------------------------
@@ -464,6 +467,12 @@ fn builtin_rule(
             return Some((
                 RepoError::ReservedPath(path.clone()),
                 format!("writes under {META_PATH_PREFIX} need a Migrate intent"),
+            ));
+        }
+        if action == Action::Write && inside(path, POLICIES_PATH) {
+            return Some((
+                RepoError::ReservedPath(path.clone()),
+                format!("{POLICIES_PATH} changes only through the policy store"),
             ));
         }
         if action == Action::Read && !migrate && inside(path, META_SECRET_PREFIX) {

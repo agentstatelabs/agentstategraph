@@ -786,6 +786,49 @@ or prefix only to a commit its namespace's refs reach, or once reached.
   namespace. Filtering them needs a namespace on each record and in the
   tables (a schema change), so it's its own task, t-011.
 
+*Then (t-004): the policy store authorizes.* `PolicyAuthorizer`
+(`agentstategraph-policy`) is an `Authorizer` over a `PolicyStore` and one
+of its refs (decided 2026-11-29: the policies come from the store, not from
+the host).
+- **Each check.** The action is the operation's `Action` name, and the
+  situation has `namespace`, plus `ref`, `path` and `id` where the target
+  has them. The store's policies decide as `evaluate` does (local rules and
+  external engines, deny over approval over allow). There are two
+  differences:
+  - an external engine gets the whole `CallContext`
+    (`ExternalEvaluator::evaluate_as`, whose default passes the agent id);
+  - an engine that fails denies, where `evaluate` skips its policy.
+- **Decisions.** Allow allows. Deny refuses with the policy's reason.
+  `RequireApproval` refuses, naming the approvers, since an authorizer can't
+  wait. No match refuses unless `allow_when_no_policy_matches`. Policies
+  that can't be read refuse.
+- **Cost.** The policies are read with `list_at` at the ref's commit and
+  kept until the ref moves, so a check is one ref lookup plus the
+  evaluation. Activity (ratified, in its window, signed) is judged at each
+  check.
+- **Context.** `CallContext` gained `groups` and `attributes`, which the
+  host verifies.
+- **Cedar in-process.** `CedarEvaluator::new()` evaluates with the
+  `cedar-policy` crate, parsing each text once.
+  - The principal is `Agent::"<agent>"`, with the context's attributes and
+    device. It is in `Principal::"<principal>"`, which is in a
+    `Group::"<name>"` per group, so `principal in Group::"team-a"` works.
+  - The resource is `Situation::"default"`, and the situation is
+    `context.situation`.
+  - No applicable `permit` is `NoPolicyMatch` (the CLI said deny).
+  - A `forbid` that errors fails the evaluation, since skipped it couldn't
+    forbid. A `permit` that errors is skipped, as Cedar skips it.
+  - The CLI runner stays, deprecated, as `new_with_path`.
+- **`/policies` is the store's (decided 2026-11-29: handles only).** A
+  handle can't change anything under `POLICIES_PATH` (`/policies`), so a
+  caller can't rewrite the rules that judge it.
+  - The built-in rules refuse a write there, whatever the intent.
+  - A view refuses a commit whose tree differs there from its first
+    parent's, which covers root writes, deletes, merges and speculations.
+  - It also refuses a ref move between trees that differ there: a
+    fast-forward merge, which makes no commit of its own.
+  - Plain calls are unchanged: the `PolicyStore` runs on a plain repository.
+
 - **`ScopedRepo`** exposes the `Repository` operations. Every one of
   them:
   - fills provenance from the context (principal, agent, delegation,
@@ -832,7 +875,7 @@ or prefix only to a commit its namespace's refs reach, or once reached.
 | t-001 | **`CallContext` and `ScopedRepo`.** Add the per-call handle. Move the active session, epoch and namespace from `Repository` fields into the context. The existing setters stay as the default context for unscoped single-user use. Build `CommitOptions` from the context, so every commit records the host-verified principal, the acting agent and the delegation chain; this resolves Plan C t-004 by wiring delegation. Scope speculation handles to the principal that created them. Key them by namespace, so a namespaced speculation is reachable (the bug class in Plan E t-005). *As built (unreleased):* see "Then (t-001)" above. The surfaces move onto it in t-007. | 1 |
 | t-002 | **`Authorizer` and `AuditSink`, behind one choke point.** Define both traits. The defaults allow everything and record nothing. Route every `ScopedRepo` operation through a single internal enforcement path, and re-express the reserved-path guards as built-in rules there. Add the enforcement mode (`ContextRequired`). **Coverage test:** with a deny-all authorizer, every public operation must fail, enumerated so that a new method without a check fails the test. An audit failure fails the operation, and a host can configure best effort instead (decided 2026-10-29). *As built (unreleased):* see "Then (t-002)" above. The enforcement mode is the `GuardedRepository` type rather than a runtime `ContextRequired` (decided 2026-11-28). | 1 |
 | t-003 | **Several stores per process.** Add a `StoreProvider` trait, `open(store_id) -> Arc<Repository>`, with two implementations. **Postgres:** one shared pool; each store is a cheap view keyed by the existing `tenant_id` column; each transaction sets `SET LOCAL app.store_id`; Row-Level Security policies on every table, under an app role without `BYPASSRLS`, so a query that forgets the filter returns nothing. **SQLite:** one file per store under a directory. Bound per-store in-memory state (watchers, speculations) with eviction. Builds on Plan D t-004 (transactions). Plan G's reference hub uses the Postgres half. *As built, the Postgres half:* `PostgresStorage::for_tenant` opens a store on the shared pool (1.4.2). Row-level security checks `asg.tenant`, which every checkout sets for the session, not per transaction, since most statements run outside one; the policies are off until `set_row_security` switches them on per database. *Decided 2026-10-29:* that half is all of it; the trait, the SQLite file per store and the bounded per-store state are dropped, and hosts cache stores themselves. | 1 |
-| t-004 | **Policy-backed `Authorizer`.** An `Authorizer` implementation backed by the policy crate, with Cedar evaluated in-process through the `cedar-policy` crate instead of the `cedar` CLI (today one subprocess per evaluation, `agentstategraph-policy-cedar/src/lib.rs:169`). Pass real principal attributes and groups from the context instead of an empty `Agent::"<id>"`. Make `/policies` a protected path that only policy APIs can write. | 2 |
+| t-004 | **Policy-backed `Authorizer`.** An `Authorizer` implementation backed by the policy crate, with Cedar evaluated in-process through the `cedar-policy` crate instead of the `cedar` CLI (today one subprocess per evaluation, `agentstategraph-policy-cedar/src/lib.rs:169`). Pass real principal attributes and groups from the context instead of an empty `Agent::"<id>"`. Make `/policies` a protected path that only policy APIs can write. *As built (unreleased):* see "Then (t-004)" above. | 2 |
 | t-005 | **Namespace read isolation.** Commit-id and prefix resolution only sees commits reachable from the context's namespace, through a commit → namespace index maintained on ref moves; measure it against a reachability walk first. Filter sessions, history rollups and control-ref records (Plan G t-001) by namespace. Make cross-namespace reads an explicit authorizer action. *As built (unreleased):* see "Then (t-005)" above. Taints and reminders don't record a namespace, so filtering them is t-011. | 2 |
 | t-006 | **Host-friendly performance.** Add an async facade (`AsyncRepository`) that runs operations on a blocking pool, so tokio hosts don't stall reactor threads. Plan D t-002 already frees storage from the caller's runtime. Bound the per-write epoch-seal check: index sealed commits and check only the commits a ref move would orphan, instead of scanning every epoch and walking the reachable graph (`repo.rs:3085-3129`). Add generation numbers to the commit graph so merge-base and bounded walks stop early. *Partly built (2026-11-07):* the seal check now runs only for a move that could orphan a sealed commit: one of `main` onto a commit that isn't its head or built on it (`seal_check_needed`). A write to any other ref, or a commit on `main`'s head, skips it. Before that it cost every write 0.5 s on a 2.5 GB store with 364 epochs, and up to 1.6 s where seals bound. A rewind still scans every epoch and walks the graph, and the async facade and generation numbers aren't built. | 2 |
 | t-007 | **Context through the surfaces.** The MCP server builds a context per call (namespace from the argument, not `fork_namespace`), and so does the HTTP server (principal from the authenticated key, Plan E t-006). Expose `scoped` in the FFI and language bindings once the Rust API settles. ASG's own server stays a single-store reference server, but it uses the same API. | 2 |

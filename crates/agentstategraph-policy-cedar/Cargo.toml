@@ -9,10 +9,19 @@ keywords.workspace = true
 categories.workspace = true
 homepage.workspace = true
 repository.workspace = true
-description = "Cedar runner implementing ExternalEvaluator for AgentStateGraph policies"
+description = "Cedar, evaluated in-process, as an ExternalEvaluator for AgentStateGraph policies"
 
 [dependencies]
+agentstategraph = { workspace = true }
 agentstategraph-policy = { workspace = true }
+cedar-policy = "4.15"
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+# For the deprecated `cedar` CLI runner only.
 tempfile = "3"
+
+[dev-dependencies]
+agentstategraph = { workspace = true, features = ["sqlite"] }
+agentstategraph-core = { workspace = true }
+agentstategraph-storage = { workspace = true, features = ["memory"] }
+chrono = { workspace = true }

@@ -1225,9 +1225,8 @@ impl AgentStateGraphServer {
     }
 
     /// Convenience: construct + register the stock Cedar runner
-    /// (`agentstategraph-policy-cedar`). The runner shells out to a
-    /// `cedar` binary on `$PATH` at evaluation time. Gated on the
-    /// `policy-cedar` feature.
+    /// (`agentstategraph-policy-cedar`), which evaluates Cedar in-process.
+    /// Gated on the `policy-cedar` feature.
     #[cfg(feature = "policy-cedar")]
     pub fn with_cedar_evaluator(self) -> Self {
         self.with_external_evaluator(Arc::new(

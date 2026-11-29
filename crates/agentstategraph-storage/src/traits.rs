@@ -847,6 +847,10 @@ pub trait RefStore: Send + Sync {
 /// The range of 32-byte ids whose hex starts with `hex_prefix`: the lowest
 /// and the highest, for a backend that keeps ids as bytes to scan. `None` for
 /// a prefix that isn't lower-case hex or is longer than an id.
+#[cfg_attr(
+    not(any(feature = "memory", feature = "sqlite", feature = "postgres")),
+    allow(dead_code)
+)]
 pub(crate) fn hex_prefix_range(hex_prefix: &str) -> Option<([u8; 32], [u8; 32])> {
     if hex_prefix.len() > 64 || !hex_prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;

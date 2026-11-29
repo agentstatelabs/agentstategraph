@@ -44,7 +44,8 @@ pub use context::CallContext;
 pub use control_repo::ControlReport;
 pub use repo::{
     CommitOptions, ContextReminderStore, HistoryExtractReport, META_PATH_PREFIX,
-    META_SCHEMA_VERSION_PATH, RepoError, Repository, RetentionPolicy, SCHEMA_VERSION,
+    META_SCHEMA_VERSION_PATH, POLICIES_PATH, RepoError, Repository, RetentionPolicy,
+    SCHEMA_VERSION,
 };
 pub use scoped::{ScopedReminders, ScopedRepo};
 pub use session::{CreateSessionParams, Session, SessionError, SessionManager};
