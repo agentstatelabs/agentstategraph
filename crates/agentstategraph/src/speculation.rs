@@ -44,14 +44,29 @@ impl std::fmt::Display for SpecHandle {
 static NEXT_SPEC_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Hard cap on the number of live speculations a `SpeculationManager` will
-/// hold at once. Each live spec pins its overlay + state root in memory, so
-/// an unbounded caller (e.g. a misbehaving agent looping on `speculate`)
-/// could exhaust memory. 1024 is well past any realistic exploration depth
-/// while still bounded. Exceeding this cap returns `SpecError::TooMany`.
+/// hold at once for one owner: the plain repository's, or each scoped
+/// caller's (see [`crate::ScopedRepo`]). Each live spec pins its overlay +
+/// state root in memory, so an unbounded caller (e.g. a misbehaving agent
+/// looping on `speculate`) could exhaust memory. 1024 is well past any
+/// realistic exploration depth while still bounded. Exceeding this cap
+/// returns `SpecError::TooMany`.
 pub const MAX_LIVE_SPECULATIONS: usize = 1024;
+
+/// Who a speculation belongs to, when a [`crate::ScopedRepo`] made it: the
+/// namespace it was made in and the principal that made it (DESIGN.md Plan F
+/// t-001). One manager serves every scoped call on a repository, and a
+/// caller sees only its own speculations there. One made through a plain
+/// `Repository` has no owner, and only plain calls see it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct SpecOwner {
+    pub(crate) namespace: agentstategraph_core::Namespace,
+    pub(crate) principal: String,
+}
 
 /// A single speculation — an isolated, mutable fork of state.
 struct Speculation {
+    /// Who may use it; see [`SpecOwner`].
+    owner: Option<SpecOwner>,
     /// Human-readable label.
     label: Option<String>,
     /// The ref this speculation was created from.
@@ -68,6 +83,10 @@ struct Speculation {
 }
 
 /// Manages all active speculations for a repository.
+///
+/// Its public methods act on speculations without an owner, the only kind a
+/// plain `Repository` makes. A speculation another caller owns reads as
+/// [`SpecError::NotFound`], so a handle doesn't reveal what it belongs to.
 pub struct SpeculationManager {
     specs: RwLock<HashMap<SpecHandle, Speculation>>,
 }
@@ -122,11 +141,57 @@ impl Default for SpeculationManager {
     }
 }
 
+/// `handle`'s speculation, if `owner` may use it.
+fn owned<'a>(
+    specs: &'a HashMap<SpecHandle, Speculation>,
+    handle: SpecHandle,
+    owner: Option<&SpecOwner>,
+) -> Result<&'a Speculation, SpecError> {
+    specs
+        .get(&handle)
+        .filter(|spec| spec.owner.as_ref() == owner)
+        .ok_or(SpecError::NotFound(handle))
+}
+
+/// [`owned`], for a change.
+fn owned_mut<'a>(
+    specs: &'a mut HashMap<SpecHandle, Speculation>,
+    handle: SpecHandle,
+    owner: Option<&SpecOwner>,
+) -> Result<&'a mut Speculation, SpecError> {
+    specs
+        .get_mut(&handle)
+        .filter(|spec| spec.owner.as_ref() == owner)
+        .ok_or(SpecError::NotFound(handle))
+}
+
+/// Take `handle`'s speculation out of the manager, if `owner` may use it.
+fn take(
+    specs: &mut HashMap<SpecHandle, Speculation>,
+    handle: SpecHandle,
+    owner: Option<&SpecOwner>,
+) -> Result<Speculation, SpecError> {
+    owned(specs, handle, owner)?;
+    Ok(specs.remove(&handle).expect("just found"))
+}
+
 impl SpeculationManager {
     pub fn new() -> Self {
         Self {
             specs: RwLock::new(HashMap::new()),
         }
+    }
+
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, HashMap<SpecHandle, Speculation>> {
+        self.specs
+            .read()
+            .expect("SpeculationManager lock poisoned by earlier panic")
+    }
+
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<SpecHandle, Speculation>> {
+        self.specs
+            .write()
+            .expect("SpeculationManager lock poisoned by earlier panic")
     }
 
     /// Create a new speculation forked from a state root.
@@ -140,18 +205,32 @@ impl SpeculationManager {
         base_root: ObjectId,
         label: Option<String>,
     ) -> Result<SpecHandle, SpecError> {
-        let mut specs = self
-            .specs
-            .write()
-            .expect("SpeculationManager lock poisoned by earlier panic");
-        if specs.len() >= MAX_LIVE_SPECULATIONS {
+        self.create_as(None, base_ref, base_root, label)
+    }
+
+    /// [`Self::create`] for `owner`. The limit counts each owner's
+    /// speculations apart, so one caller can't use up another's.
+    pub(crate) fn create_as(
+        &self,
+        owner: Option<&SpecOwner>,
+        base_ref: &str,
+        base_root: ObjectId,
+        label: Option<String>,
+    ) -> Result<SpecHandle, SpecError> {
+        let mut specs = self.write();
+        let live = specs
+            .values()
+            .filter(|spec| spec.owner.as_ref() == owner)
+            .count();
+        if live >= MAX_LIVE_SPECULATIONS {
             return Err(SpecError::TooMany {
-                live: specs.len(),
+                live,
                 max: MAX_LIVE_SPECULATIONS,
             });
         }
         let handle = SpecHandle(NEXT_SPEC_ID.fetch_add(1, Ordering::Relaxed));
         let spec = Speculation {
+            owner: owner.cloned(),
             label,
             base_ref: base_ref.to_string(),
             base_root,
@@ -169,11 +248,19 @@ impl SpeculationManager {
         store: &dyn ObjectStore,
         path: &str,
     ) -> Result<Object, SpecError> {
-        let specs = self
-            .specs
-            .read()
-            .expect("SpeculationManager lock poisoned by earlier panic");
-        let spec = specs.get(&handle).ok_or(SpecError::NotFound(handle))?;
+        self.get_as(None, handle, store, path)
+    }
+
+    /// [`Self::get`] for `owner`.
+    pub(crate) fn get_as(
+        &self,
+        owner: Option<&SpecOwner>,
+        handle: SpecHandle,
+        store: &dyn ObjectStore,
+        path: &str,
+    ) -> Result<Object, SpecError> {
+        let specs = self.read();
+        let spec = owned(&specs, handle, owner)?;
         let resolver = OverlayResolver {
             overlay: &spec.overlay,
             store,
@@ -199,11 +286,20 @@ impl SpeculationManager {
         path: &str,
         value: &Object,
     ) -> Result<(), SpecError> {
-        let mut specs = self
-            .specs
-            .write()
-            .expect("SpeculationManager lock poisoned by earlier panic");
-        let spec = specs.get_mut(&handle).ok_or(SpecError::NotFound(handle))?;
+        self.set_as(None, handle, store, path, value)
+    }
+
+    /// [`Self::set`] for `owner`.
+    pub(crate) fn set_as(
+        &self,
+        owner: Option<&SpecOwner>,
+        handle: SpecHandle,
+        store: &dyn ObjectStore,
+        path: &str,
+        value: &Object,
+    ) -> Result<(), SpecError> {
+        let mut specs = self.write();
+        let spec = owned_mut(&mut specs, handle, owner)?;
 
         let state_path = agentstategraph_core::StatePath::parse(path)
             .map_err(|e| TreeError::PathNotFound(e.to_string()))?;
@@ -225,11 +321,19 @@ impl SpeculationManager {
         store: &dyn ObjectStore,
         path: &str,
     ) -> Result<(), SpecError> {
-        let mut specs = self
-            .specs
-            .write()
-            .expect("SpeculationManager lock poisoned by earlier panic");
-        let spec = specs.get_mut(&handle).ok_or(SpecError::NotFound(handle))?;
+        self.delete_as(None, handle, store, path)
+    }
+
+    /// [`Self::delete`] for `owner`.
+    pub(crate) fn delete_as(
+        &self,
+        owner: Option<&SpecOwner>,
+        handle: SpecHandle,
+        store: &dyn ObjectStore,
+        path: &str,
+    ) -> Result<(), SpecError> {
+        let mut specs = self.write();
+        let spec = owned_mut(&mut specs, handle, owner)?;
 
         let state_path = agentstategraph_core::StatePath::parse(path)
             .map_err(|e| TreeError::PathNotFound(e.to_string()))?;
@@ -246,10 +350,17 @@ impl SpeculationManager {
         handles: &[SpecHandle],
         store: &dyn ObjectStore,
     ) -> Result<SpecComparison, SpecError> {
-        let specs = self
-            .specs
-            .read()
-            .expect("SpeculationManager lock poisoned by earlier panic");
+        self.compare_as(None, handles, store)
+    }
+
+    /// [`Self::compare`] for `owner`.
+    pub(crate) fn compare_as(
+        &self,
+        owner: Option<&SpecOwner>,
+        handles: &[SpecHandle],
+        store: &dyn ObjectStore,
+    ) -> Result<SpecComparison, SpecError> {
+        let specs = self.read();
 
         let mut entries = Vec::new();
         let mut base_ref = String::new();
@@ -257,7 +368,7 @@ impl SpeculationManager {
         let resolver = StorageObjectResolver(store);
 
         for &handle in handles {
-            let spec = specs.get(&handle).ok_or(SpecError::NotFound(handle))?;
+            let spec = owned(&specs, handle, owner)?;
             base_ref = spec.base_ref.clone();
 
             let diff_ops =
@@ -276,11 +387,7 @@ impl SpeculationManager {
     /// Commit a speculation — returns the final state root ObjectId.
     /// The speculation is consumed (removed from the manager).
     pub fn commit(&self, handle: SpecHandle) -> Result<(ObjectId, String), SpecError> {
-        let mut specs = self
-            .specs
-            .write()
-            .expect("SpeculationManager lock poisoned by earlier panic");
-        let spec = specs.remove(&handle).ok_or(SpecError::NotFound(handle))?;
+        let spec = take(&mut self.write(), handle, None)?;
         Ok((spec.current_root, spec.base_ref))
     }
 
@@ -292,53 +399,71 @@ impl SpeculationManager {
         &self,
         handle: SpecHandle,
     ) -> Result<(ObjectId, ObjectId, String), SpecError> {
-        let mut specs = self
-            .specs
-            .write()
-            .expect("SpeculationManager lock poisoned by earlier panic");
-        let spec = specs.remove(&handle).ok_or(SpecError::NotFound(handle))?;
+        self.commit_with_base_as(None, handle)
+    }
+
+    /// [`Self::commit_with_base`] for `owner`.
+    pub(crate) fn commit_with_base_as(
+        &self,
+        owner: Option<&SpecOwner>,
+        handle: SpecHandle,
+    ) -> Result<(ObjectId, ObjectId, String), SpecError> {
+        let spec = take(&mut self.write(), handle, owner)?;
         Ok((spec.current_root, spec.base_root, spec.base_ref))
     }
 
     /// Discard a speculation — all changes are lost.
     /// Since we use structural sharing, this is essentially free.
     pub fn discard(&self, handle: SpecHandle) -> Result<(), SpecError> {
-        let mut specs = self
-            .specs
-            .write()
-            .expect("SpeculationManager lock poisoned by earlier panic");
-        specs.remove(&handle).ok_or(SpecError::NotFound(handle))?;
+        self.discard_as(None, handle)
+    }
+
+    /// [`Self::discard`] for `owner`.
+    pub(crate) fn discard_as(
+        &self,
+        owner: Option<&SpecOwner>,
+        handle: SpecHandle,
+    ) -> Result<(), SpecError> {
+        take(&mut self.write(), handle, owner)?;
         Ok(())
     }
 
     /// Get the current state root of a speculation (for external use).
     pub fn current_root(&self, handle: SpecHandle) -> Result<ObjectId, SpecError> {
-        let specs = self
-            .specs
-            .read()
-            .expect("SpeculationManager lock poisoned by earlier panic");
-        let spec = specs.get(&handle).ok_or(SpecError::NotFound(handle))?;
-        Ok(spec.current_root)
+        self.current_root_as(None, handle)
+    }
+
+    /// [`Self::current_root`] for `owner`.
+    pub(crate) fn current_root_as(
+        &self,
+        owner: Option<&SpecOwner>,
+        handle: SpecHandle,
+    ) -> Result<ObjectId, SpecError> {
+        Ok(owned(&self.read(), handle, owner)?.current_root)
+    }
+
+    /// Whether `owner` may use `handle`'s speculation.
+    pub(crate) fn owns(&self, owner: Option<&SpecOwner>, handle: SpecHandle) -> bool {
+        owned(&self.read(), handle, owner).is_ok()
     }
 
     /// List all active speculations.
     pub fn list(&self) -> Vec<(SpecHandle, Option<String>)> {
-        let specs = self
-            .specs
-            .read()
-            .expect("SpeculationManager lock poisoned by earlier panic");
-        specs
+        self.list_as(None)
+    }
+
+    /// [`Self::list`] for `owner`.
+    pub(crate) fn list_as(&self, owner: Option<&SpecOwner>) -> Vec<(SpecHandle, Option<String>)> {
+        self.read()
             .iter()
+            .filter(|(_, spec)| spec.owner.as_ref() == owner)
             .map(|(&handle, spec)| (handle, spec.label.clone()))
             .collect()
     }
 
-    /// How many active speculations.
+    /// How many active speculations, whoever owns them.
     pub fn count(&self) -> usize {
-        self.specs
-            .read()
-            .expect("SpeculationManager lock poisoned by earlier panic")
-            .len()
+        self.read().len()
     }
 }
 

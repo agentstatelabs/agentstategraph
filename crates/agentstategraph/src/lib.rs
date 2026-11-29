@@ -19,6 +19,7 @@ pub mod context;
 pub mod control;
 pub mod control_repo;
 pub mod repo;
+pub mod scoped;
 pub mod session;
 pub mod speculation;
 #[cfg(feature = "sync")]
@@ -40,6 +41,7 @@ pub use repo::{
     CommitOptions, ContextReminderStore, HistoryExtractReport, META_PATH_PREFIX,
     META_SCHEMA_VERSION_PATH, RepoError, Repository, RetentionPolicy, SCHEMA_VERSION,
 };
+pub use scoped::ScopedRepo;
 pub use session::{CreateSessionParams, Session, SessionError, SessionManager};
 pub use speculation::{SpecComparison, SpecHandle, SpeculationManager};
 pub use telemetry::{emit_commit_events, link_commits_to_traces};

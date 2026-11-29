@@ -12,9 +12,11 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Barrier};
 use std::thread::JoinHandle;
 
-use agentstategraph::{CommitOptions, RepoError, Repository, RetentionPolicy};
+use agentstategraph::{
+    CallContext, CommitOptions, CreateSessionParams, RepoError, Repository, RetentionPolicy,
+};
 use agentstategraph_core::{
-    Authority, CommitBuilder, EpochStatus, Intent, IntentCategory, Namespace, Object,
+    Authority, CommitBuilder, EpochStatus, Intent, IntentCategory, Namespace, Object, SessionStatus,
 };
 use agentstategraph_storage::{MemoryStorage, PostgresStorage, SqliteStorage, Storage};
 use serde_json::json;
@@ -1402,6 +1404,162 @@ fn a_shallow_history_on_this_backend(f: &Fixture) {
     assert_eq!(other.shallow_commits().unwrap(), vec![ids[1]]);
 }
 
+/// Two callers in one process, each in its own namespace, session and epoch,
+/// write at once without touching each other, and the repository's own
+/// active session and epoch reach neither (DESIGN.md Plan F t-001). Both
+/// defaults here would refuse a write: an ended session and a sealed epoch.
+fn scoped_calls_keep_to_their_context(f: &Fixture) {
+    const LAPTOP: &str = "0123456789abcdef0123456789abcdef";
+    const PER_CALLER: usize = 8;
+    let repo = f.open();
+    repo.init().unwrap();
+    let head = repo.head("main").unwrap();
+    let session = |agent: &str, ns: Option<&str>| {
+        repo.sessions()
+            .create(
+                agent,
+                "main",
+                head,
+                CreateSessionParams {
+                    parent_session: None,
+                    delegated_intent: None,
+                    report_to: None,
+                    path_scope: None,
+                    scope_namespace: ns.map(|n| Namespace::new(n).unwrap()),
+                },
+            )
+            .unwrap()
+            .id
+    };
+
+    // The process-wide defaults, both of which refuse a commit.
+    let stale = session("agent/old", None);
+    repo.sessions()
+        .end(&stale, SessionStatus::Completed)
+        .unwrap();
+    repo.create_epoch("closed", "sealed before the callers came", vec![])
+        .unwrap();
+    repo.seal_epoch("closed", "done").unwrap();
+    repo.set_active_session(Some(stale)).unwrap();
+    repo.set_active_epoch(Some("closed".into())).unwrap();
+    assert!(
+        repo.set_json("main", "/plain", &json!(1), opts("plain"))
+            .is_err(),
+        "the defaults apply to plain calls"
+    );
+
+    // Each caller's session names its namespace; the context doesn't.
+    let (session_a, session_b) = (
+        session("agent/a", Some("team-a")),
+        session("agent/b", Some("team-b")),
+    );
+    let a = repo
+        .scoped(
+            CallContext::new("agent/a")
+                .with_principal("human/alice")
+                .with_device(LAPTOP)
+                .with_session(session_a.clone())
+                .with_epoch("epoch-a"),
+        )
+        .unwrap();
+    let b = repo
+        .scoped(
+            CallContext::new("agent/b")
+                .with_principal("human/bob")
+                .with_session(session_b)
+                .with_epoch("epoch-b"),
+        )
+        .unwrap();
+    assert_eq!(a.namespace().as_str(), "team-a");
+    assert_eq!(b.namespace().as_str(), "team-b");
+    a.init().unwrap();
+    b.init().unwrap();
+    a.create_epoch("epoch-a", "alice's", vec![]).unwrap();
+    b.create_epoch("epoch-b", "bob's", vec![]).unwrap();
+
+    let barrier = Arc::new(Barrier::new(2));
+    let writer = |scoped: &agentstategraph::ScopedRepo, who: &'static str| {
+        let (scoped, barrier) = (scoped.clone(), Arc::clone(&barrier));
+        f.spawn(move || {
+            barrier.wait();
+            (0..PER_CALLER)
+                .map(|i| {
+                    scoped
+                        .set_json(
+                            "main",
+                            &format!("/log/w{i}"),
+                            &json!(who),
+                            CommitOptions::new("agent/anyone", IntentCategory::Refine, who),
+                        )
+                        .unwrap()
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    let (writes_a, writes_b) = (writer(&a, "alice"), writer(&b, "bob"));
+    let (writes_a, writes_b) = (writes_a.join().unwrap(), writes_b.join().unwrap());
+
+    for (scoped, who) in [(&a, "alice"), (&b, "bob")] {
+        for i in 0..PER_CALLER {
+            assert_eq!(
+                scoped.get_json("main", &format!("/log/w{i}")).unwrap(),
+                json!(who),
+                "{who}'s namespace holds only {who}'s writes"
+            );
+        }
+    }
+    assert!(
+        repo.get_json("main", "/log/w0").is_err(),
+        "nothing in default"
+    );
+
+    // Read back through a second repository over the same store.
+    let other = f.open();
+    let commit = |id| other.get_commit(id).unwrap().unwrap();
+    for id in &writes_a {
+        let c = commit(id);
+        assert_eq!(c.agent_id, "agent/a");
+        assert_eq!(c.authority.principal, "human/alice");
+        assert_eq!(c.device.as_deref(), Some(LAPTOP));
+        assert_eq!(c.compute_id(), c.id, "content address intact");
+    }
+    for id in &writes_b {
+        let c = commit(id);
+        assert_eq!(c.agent_id, "agent/b");
+        assert_eq!(c.authority.principal, "human/bob");
+        assert_eq!(c.device, None);
+    }
+
+    // Each caller's commits joined its own epoch, and none joined the
+    // sealed default.
+    let members = |epoch: &str| other.get_epoch(epoch).unwrap().commits;
+    let (in_a, in_b) = (members("epoch-a"), members("epoch-b"));
+    assert!(writes_a.iter().all(|id| in_a.contains(id)), "{in_a:?}");
+    assert!(writes_b.iter().all(|id| in_b.contains(id)), "{in_b:?}");
+    assert!(writes_a.iter().all(|id| !in_b.contains(id)));
+    assert!(writes_b.iter().all(|id| !in_a.contains(id)));
+    let closed = members("closed");
+    assert!(
+        writes_a
+            .iter()
+            .chain(&writes_b)
+            .all(|id| !closed.contains(id))
+    );
+
+    // And its own session: once alice's ends, her commits can't join it,
+    // while bob's go on.
+    repo.sessions()
+        .end(&session_a, SessionStatus::Completed)
+        .unwrap();
+    assert!(
+        a.set_json("main", "/late", &json!(1), opts("late"))
+            .is_err(),
+        "alice's commits join her session"
+    );
+    b.set_json("main", "/late", &json!(1), opts("late"))
+        .unwrap();
+}
+
 #[test]
 fn write_branch_merge() {
     run("write_branch_merge_history", write_branch_merge_history);
@@ -1417,6 +1575,14 @@ fn device_on_control_writes() {
     run(
         "control_writes_carry_the_callers_device",
         control_writes_carry_the_callers_device,
+    );
+}
+
+#[test]
+fn scoped_calls() {
+    run(
+        "scoped_calls_keep_to_their_context",
+        scoped_calls_keep_to_their_context,
     );
 }
 

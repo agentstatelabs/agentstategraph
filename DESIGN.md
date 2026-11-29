@@ -657,7 +657,7 @@ epoch and request id rather than replacing it. `commit_options` builds
 `CommitOptions` from it; `TaskStore::with_context` and
 `PolicyStore::with_context` stamp their commits with it. Commits gained an
 optional `device`, left out of the hash when unset so existing ids hold.
-There is no `ScopedRepo`, `Authorizer` or `AuditSink` yet.
+It had no `ScopedRepo`, `Authorizer` or `AuditSink`.
 
 *Then (1.7): the control writes.* Taints, epochs and reminders took
 only an agent id, or committed as `system`, so they couldn't carry a device.
@@ -668,6 +668,32 @@ commit then carry the caller. The plain methods are unchanged; `ScopedRepo`
 will call the `*_with_context` ones. Still `system`: an epoch's membership
 commit (made for whichever commit lands in the active epoch), assigning an
 epoch's namespace, reconciling the control ref, and sync's own bookkeeping.
+
+*Then (t-001): `ScopedRepo`.* `CallContext` gained `namespace`, `session`,
+`epoch` and `request_id`. `Repository::scoped(ctx)` returns a `ScopedRepo`
+over a view of the repository. The view shares the storage, the speculation
+manager and the GC-pin instance, and has its own namespace, session and epoch,
+taken from the context. Every internal path already reads those through the
+view, so nothing below it needed a context threaded in.
+- **Namespace:** the context's, else the session's `scope_namespace`, else
+  the repository's configured one. A context naming a namespace other than
+  its session's is `InvalidContext`.
+- **Process-wide state:** the repository's active session and epoch are only
+  the plain calls' default. A view never reads them.
+- **Provenance:** a view stamps every commit in `create_commit` with the
+  context's agent, authority and device (`CallContext::stamp`). `ScopedRepo`
+  stamps the options on the way in as well, because the taint hook runs
+  before the commit is built and judges `options.agent_id`.
+- **Delegation:** a chain must connect the principal to the agent, unexpired.
+  It is checked at `scoped()` and before each write. Its scopes aren't
+  evaluated: that is t-002's authorizer.
+- **Speculations:** each carries an owner, the principal and namespace that
+  made it; a plain repository's have none. The manager answers only for the
+  caller's own, so another caller's handle reads as not found. A call drops
+  GC pins only for a speculation it owns, since handle ids are global.
+- **Not covered by `ScopedRepo`:** store-wide operations stay on
+  `Repository`. `fork_namespace` is unchanged, and the surfaces still use it
+  until t-007.
 
 - **`ScopedRepo`** exposes the `Repository` operations. Every one of
   them:
@@ -710,7 +736,7 @@ epoch's namespace, reconciling the control ref, and sync's own bookkeeping.
 
 | Task | Description | Wave |
 |------|-------------|------|
-| t-001 | **`CallContext` and `ScopedRepo`.** Add the per-call handle. Move the active session, epoch and namespace from `Repository` fields into the context. The existing setters stay as the default context for unscoped single-user use. Build `CommitOptions` from the context, so every commit records the host-verified principal, the acting agent and the delegation chain; this resolves Plan C t-004 by wiring delegation. Scope speculation handles to the principal that created them. Key them by namespace, so a namespaced speculation is reachable (the bug class in Plan E t-005). | 1 |
+| t-001 | **`CallContext` and `ScopedRepo`.** Add the per-call handle. Move the active session, epoch and namespace from `Repository` fields into the context. The existing setters stay as the default context for unscoped single-user use. Build `CommitOptions` from the context, so every commit records the host-verified principal, the acting agent and the delegation chain; this resolves Plan C t-004 by wiring delegation. Scope speculation handles to the principal that created them. Key them by namespace, so a namespaced speculation is reachable (the bug class in Plan E t-005). *As built (unreleased):* see "Then (t-001)" above. The surfaces move onto it in t-007. | 1 |
 | t-002 | **`Authorizer` and `AuditSink`, behind one choke point.** Define both traits. The defaults allow everything and record nothing. Route every `ScopedRepo` operation through a single internal enforcement path, and re-express the reserved-path guards as built-in rules there. Add the enforcement mode (`ContextRequired`). **Coverage test:** with a deny-all authorizer, every public operation must fail, enumerated so that a new method without a check fails the test. An audit failure fails the operation, and a host can configure best effort instead (decided 2026-10-29). | 1 |
 | t-003 | **Several stores per process.** Add a `StoreProvider` trait, `open(store_id) -> Arc<Repository>`, with two implementations. **Postgres:** one shared pool; each store is a cheap view keyed by the existing `tenant_id` column; each transaction sets `SET LOCAL app.store_id`; Row-Level Security policies on every table, under an app role without `BYPASSRLS`, so a query that forgets the filter returns nothing. **SQLite:** one file per store under a directory. Bound per-store in-memory state (watchers, speculations) with eviction. Builds on Plan D t-004 (transactions). Plan G's reference hub uses the Postgres half. *As built, the Postgres half:* `PostgresStorage::for_tenant` opens a store on the shared pool (1.4.2). Row-level security checks `asg.tenant`, which every checkout sets for the session, not per transaction, since most statements run outside one; the policies are off until `set_row_security` switches them on per database. *Decided 2026-10-29:* that half is all of it; the trait, the SQLite file per store and the bounded per-store state are dropped, and hosts cache stores themselves. | 1 |
 | t-004 | **Policy-backed `Authorizer`.** An `Authorizer` implementation backed by the policy crate, with Cedar evaluated in-process through the `cedar-policy` crate instead of the `cedar` CLI (today one subprocess per evaluation, `agentstategraph-policy-cedar/src/lib.rs:169`). Pass real principal attributes and groups from the context instead of an empty `Agent::"<id>"`. Make `/policies` a protected path that only policy APIs can write. | 2 |

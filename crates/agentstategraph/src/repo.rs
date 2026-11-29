@@ -17,7 +17,9 @@ use agentstategraph_storage::{
     StoreTotals,
 };
 
-use crate::speculation::{SpecComparison, SpecError, SpecHandle, SpeculationManager};
+use crate::context::CallContext;
+use crate::scoped::ScopedRepo;
+use crate::speculation::{SpecComparison, SpecError, SpecHandle, SpecOwner, SpeculationManager};
 use crate::telemetry::{self, op_span, write_span};
 use crate::tree::{self, TreeError};
 
@@ -164,12 +166,20 @@ pub struct EpochViolation {
 /// The primary API for interacting with an AgentStateGraph state store.
 pub struct Repository {
     storage: Arc<dyn Storage + Send + Sync>,
-    specs: SpeculationManager,
-    /// Unique per `Repository` value. Open speculations pin their roots in the
-    /// store under keys built from it, so a GC sweep in any process keeps
-    /// their not-yet-committed objects (see `pin_speculation`).
+    /// Shared with every [`ScopedRepo`] made from this repository, each of
+    /// which sees only its own speculations (see `spec_owner`).
+    specs: Arc<SpeculationManager>,
+    /// Unique per `Repository` value, and shared with its scoped views. Open
+    /// speculations pin their roots in the store under keys built from it,
+    /// so a GC sweep in any process keeps their not-yet-committed objects
+    /// (see `pin_speculation`).
     instance: String,
-    watch_mgr: crate::watch::WatchManager,
+    watch_mgr: Arc<crate::watch::WatchManager>,
+    /// The caller, when this value is a [`ScopedRepo`]'s view (DESIGN.md
+    /// Plan F t-001). Every commit it builds is stamped with the caller's
+    /// provenance, and it uses only the caller's speculations. `None` for a
+    /// plain repository.
+    context: Option<Arc<CallContext>>,
     /// Configured namespace for this repository instance. The active session's
     /// `scope_namespace` takes priority when resolving the effective namespace
     /// (see `active_namespace()`). Defaults to `Namespace::default_ns()`.
@@ -479,6 +489,13 @@ pub enum RepoError {
     #[error("cross-namespace merge denied: no PolicyStore configured")]
     CrossNamespaceAccessDenied,
 
+    /// A [`crate::CallContext`] a scoped call can't act on: a delegation
+    /// chain that doesn't lead from the principal to the agent or has
+    /// expired, or a namespace other than its session's (DESIGN.md Plan F
+    /// t-001).
+    #[error("invalid call context: {0}")]
+    InvalidContext(String),
+
     #[error("taint hook rejected write{}: {source}", match .taint_id {
         Some(id) => format!(" (taint: {id})"),
         None => String::new(),
@@ -518,6 +535,7 @@ impl RepoError {
             RepoError::ReservedRef(_) => "reserved_ref",
             RepoError::NamespaceNotFound(_) => "namespace_not_found",
             RepoError::CrossNamespaceAccessDenied => "cross_namespace_denied",
+            RepoError::InvalidContext(_) => "invalid_context",
             RepoError::Taint { .. } => "taint_blocked",
         }
     }
@@ -630,9 +648,10 @@ impl Repository {
             .unwrap_or(true);
         let repo = Self {
             storage,
-            specs: SpeculationManager::new(),
+            specs: Arc::new(SpeculationManager::new()),
             instance: uuid::Uuid::new_v4().simple().to_string(),
-            watch_mgr: crate::watch::WatchManager::new(),
+            watch_mgr: Arc::new(crate::watch::WatchManager::new()),
+            context: None,
             namespace: Namespace::default_ns(),
             active_session_namespace: std::sync::RwLock::new(None),
             active_epoch: std::sync::RwLock::new(None),
@@ -669,15 +688,19 @@ impl Repository {
     /// The forked repository inherits `epoch_seal_strict` and the active
     /// epoch/session ids from the parent; speculation state and watch
     /// subscriptions start fresh (they are in-memory and call-scoped).
+    ///
+    /// [`Self::scoped`] is the per-caller alternative: it shares
+    /// speculations, and doesn't inherit the process-wide session and epoch.
     pub fn fork_namespace(&self, ns: Namespace) -> Self {
         let epoch = self.active_epoch.read().unwrap().clone();
         let session = self.active_session.read().unwrap().clone();
         let session_ns = self.active_session_namespace.read().unwrap().clone();
         Self {
             storage: Arc::clone(&self.storage),
-            specs: crate::speculation::SpeculationManager::new(),
+            specs: Arc::new(crate::speculation::SpeculationManager::new()),
             instance: uuid::Uuid::new_v4().simple().to_string(),
-            watch_mgr: crate::watch::WatchManager::new(),
+            watch_mgr: Arc::new(crate::watch::WatchManager::new()),
+            context: self.context.clone(),
             namespace: ns,
             active_epoch: std::sync::RwLock::new(epoch),
             active_session: std::sync::RwLock::new(session),
@@ -685,6 +708,75 @@ impl Repository {
             branch_refs_only: self.branch_refs_only,
             active_session_namespace: std::sync::RwLock::new(session_ns),
         }
+    }
+
+    /// A handle for one caller's calls (DESIGN.md Plan F t-001), from the
+    /// identity the host has verified.
+    ///
+    /// The handle works in the context's namespace, else the session's when
+    /// it has one, else this repository's configured namespace. Its commits
+    /// join the context's session and epoch, and carry the context's agent,
+    /// principal, delegation chain and device whatever a call's
+    /// [`CommitOptions`] name. This repository's active session and epoch
+    /// (the setters' process-wide default) don't apply to it, and two
+    /// callers' handles don't affect each other. Speculations are the
+    /// caller's own: one made through a handle is reachable from any handle
+    /// for the same principal in the same namespace, and from nowhere else.
+    ///
+    /// Refused with [`RepoError::InvalidContext`] when the delegation chain
+    /// doesn't lead from the principal to the agent or has a link expired,
+    /// or when the context names a namespace other than its session's.
+    /// Cheap: it shares this repository's storage and speculations.
+    pub fn scoped(&self, context: CallContext) -> Result<ScopedRepo, RepoError> {
+        context.check_delegation(chrono::Utc::now())?;
+        let session_namespace = match &context.session {
+            Some(id) => self
+                .storage
+                .get_session(id)?
+                .and_then(|s| s.scope_namespace),
+            None => None,
+        };
+        let namespace = match (&context.namespace, session_namespace) {
+            (Some(ns), Some(session_ns)) if *ns != session_ns => {
+                return Err(RepoError::InvalidContext(format!(
+                    "session '{}' is scoped to namespace '{}', not '{}'",
+                    context.session.as_deref().unwrap_or_default(),
+                    session_ns.as_str(),
+                    ns.as_str()
+                )));
+            }
+            (Some(ns), _) => ns.clone(),
+            (None, Some(session_ns)) => session_ns,
+            (None, None) => self.namespace.clone(),
+        };
+        let view = Self {
+            storage: Arc::clone(&self.storage),
+            specs: Arc::clone(&self.specs),
+            instance: self.instance.clone(),
+            watch_mgr: Arc::clone(&self.watch_mgr),
+            namespace,
+            active_epoch: std::sync::RwLock::new(context.epoch.clone()),
+            active_session: std::sync::RwLock::new(context.session.clone()),
+            active_session_namespace: std::sync::RwLock::new(None),
+            epoch_seal_strict: self.epoch_seal_strict,
+            branch_refs_only: self.branch_refs_only,
+            context: Some(Arc::new(context)),
+        };
+        Ok(ScopedRepo::new(Arc::new(view)))
+    }
+
+    /// Whose speculations this value uses: a scoped view's caller in its
+    /// namespace, or `None` for a plain repository.
+    fn spec_owner(&self) -> Option<SpecOwner> {
+        self.context.as_ref().map(|ctx| SpecOwner {
+            namespace: self.namespace.clone(),
+            principal: ctx.principal().to_string(),
+        })
+    }
+
+    /// The caller, when this value is a [`ScopedRepo`]'s view.
+    pub(crate) fn call_context(&self) -> Option<&CallContext> {
+        self.context.as_deref()
     }
 
     /// The namespace this repository was configured with. The *effective*
@@ -1613,7 +1705,12 @@ impl Repository {
 
         let handle = self
             .specs
-            .create(from_ref, commit.state_root, label)
+            .create_as(
+                self.spec_owner().as_ref(),
+                from_ref,
+                commit.state_root,
+                label,
+            )
             .map_err(RepoError::Speculation)?;
         if let Err(e) = self.pin_speculation(handle, Some(&commit.state_root)) {
             let _ = self.discard_speculation(handle);
@@ -1625,7 +1722,12 @@ impl Repository {
     /// Get a value from a speculation's state.
     pub fn spec_get(&self, handle: SpecHandle, path: &str) -> Result<Object, RepoError> {
         self.specs
-            .get(handle, self.storage.as_ref(), path)
+            .get_as(
+                self.spec_owner().as_ref(),
+                handle,
+                self.storage.as_ref(),
+                path,
+            )
             .map_err(RepoError::Speculation)
     }
 
@@ -1637,7 +1739,13 @@ impl Repository {
         value: &Object,
     ) -> Result<(), RepoError> {
         self.specs
-            .set(handle, self.storage.as_ref(), path, value)
+            .set_as(
+                self.spec_owner().as_ref(),
+                handle,
+                self.storage.as_ref(),
+                path,
+                value,
+            )
             .map_err(RepoError::Speculation)?;
         self.pin_speculation(handle, None)
     }
@@ -1662,7 +1770,12 @@ impl Repository {
     /// Delete a value in a speculation's state.
     pub fn spec_delete(&self, handle: SpecHandle, path: &str) -> Result<(), RepoError> {
         self.specs
-            .delete(handle, self.storage.as_ref(), path)
+            .delete_as(
+                self.spec_owner().as_ref(),
+                handle,
+                self.storage.as_ref(),
+                path,
+            )
             .map_err(RepoError::Speculation)?;
         self.pin_speculation(handle, None)
     }
@@ -1673,7 +1786,7 @@ impl Repository {
         handles: &[SpecHandle],
     ) -> Result<SpecComparison, RepoError> {
         self.specs
-            .compare(handles, self.storage.as_ref())
+            .compare_as(self.spec_owner().as_ref(), handles, self.storage.as_ref())
             .map_err(RepoError::Speculation)
     }
 
@@ -1691,8 +1804,12 @@ impl Repository {
         let span = write_span!("asg.speculation.commit", tracing::field::Empty, options);
         span.record("asg.speculation.id", handle.id());
         telemetry::write("commit_speculation", span, || {
+            // Only the caller's own speculation's pins are its to drop.
+            let owned = self.specs.owns(self.spec_owner().as_ref(), handle);
             let result = self.commit_speculation_inner(handle, options);
-            self.unpin_speculation(handle);
+            if owned {
+                self.unpin_speculation(handle);
+            }
             result
         })
     }
@@ -1704,7 +1821,7 @@ impl Repository {
     ) -> Result<ObjectId, RepoError> {
         let (spec_root, base_root, base_ref) = self
             .specs
-            .commit_with_base(handle)
+            .commit_with_base_as(self.spec_owner().as_ref(), handle)
             .map_err(RepoError::Speculation)?;
         tracing::Span::current().record("asg.ref.name", base_ref.as_str());
         let resolver = StorageResolver {
@@ -1811,8 +1928,11 @@ impl Repository {
         let span = write_span!("asg.speculation.commit", tracing::field::Empty, options);
         span.record("asg.speculation.id", handle.id());
         telemetry::write("commit_speculation", span, || {
+            let owned = self.specs.owns(self.spec_owner().as_ref(), handle);
             let result = self.commit_speculation_cas_inner(handle, expected_head, options);
-            self.unpin_speculation(handle);
+            if owned {
+                self.unpin_speculation(handle);
+            }
             result
         })
     }
@@ -1825,7 +1945,7 @@ impl Repository {
     ) -> Result<ObjectId, RepoError> {
         let (spec_root, base_root, base_ref) = self
             .specs
-            .commit_with_base(handle)
+            .commit_with_base_as(self.spec_owner().as_ref(), handle)
             .map_err(RepoError::Speculation)?;
         tracing::Span::current().record("asg.ref.name", base_ref.as_str());
         let expected_root = self
@@ -1868,8 +1988,11 @@ impl Repository {
             asg.speculation.id = handle.id(),
         );
         telemetry::run(span, || {
+            self.specs
+                .discard_as(self.spec_owner().as_ref(), handle)
+                .map_err(RepoError::Speculation)?;
             self.unpin_speculation(handle);
-            self.specs.discard(handle).map_err(RepoError::Speculation)
+            Ok(())
         })
     }
 
@@ -1890,7 +2013,7 @@ impl Repository {
         }
         let current = self
             .specs
-            .current_root(handle)
+            .current_root_as(self.spec_owner().as_ref(), handle)
             .map_err(RepoError::Speculation)?;
         self.storage
             .gc_pin_root(&self.speculation_pin_key(handle, "cur"), &current)?;
@@ -1914,7 +2037,7 @@ impl Repository {
 
     /// List all active speculations.
     pub fn list_speculations(&self) -> Vec<(SpecHandle, Option<String>)> {
-        self.specs.list()
+        self.specs.list_as(self.spec_owner().as_ref())
     }
 
     // -----------------------------------------------------------------------
@@ -2212,6 +2335,10 @@ impl Repository {
     /// Set (or clear) the active epoch id. When set, commits created via
     /// `commit`/`set`/`merge`/`commit_speculation` will be associated
     /// with that epoch in storage.
+    ///
+    /// This is the default for plain calls on this repository, shared by
+    /// every caller of it. A [`ScopedRepo`] joins its context's epoch
+    /// instead, and never this one.
     pub fn set_active_epoch(&self, id: Option<String>) -> Result<(), RepoError> {
         *self
             .active_epoch
@@ -2231,6 +2358,9 @@ impl Repository {
 
     /// Set (or clear) the active session id.
     /// Eagerly caches the session's `scope_namespace` to avoid per-call storage lookups.
+    ///
+    /// Like [`Self::set_active_epoch`], the default for plain calls only: a
+    /// [`ScopedRepo`] uses its context's session and namespace.
     pub fn set_active_session(&self, id: Option<String>) -> Result<(), RepoError> {
         // Cache the session's scope_namespace to avoid per-call storage lookups.
         let ns_override = if let Some(ref session_id) = id {
@@ -4098,6 +4228,15 @@ impl Repository {
         parents: Vec<ObjectId>,
         options: CommitOptions,
     ) -> Result<Commit, RepoError> {
+        // A scoped view's commits are its caller's, whatever the options say,
+        // and only while the caller's delegation holds.
+        let options = match &self.context {
+            Some(ctx) => {
+                ctx.check_delegation(chrono::Utc::now())?;
+                ctx.stamp(options)
+            }
+            None => options,
+        };
         let mut builder = CommitBuilder::new(
             state_root,
             options.agent_id,
