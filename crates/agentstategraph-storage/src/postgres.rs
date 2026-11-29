@@ -500,9 +500,11 @@ const SCHEMA_DDL: &str = "
 
                 -- History walks (version 2). A walk follows parent ids from
                 -- the commit JSON to the commits holding them, in one
-                -- recursive query; this index makes each step a lookup.
-                -- Reading the JSON rather than a separate edges table means a
-                -- commit written by an older binary is walkable too.
+                -- recursive query. Reading the JSON rather than a separate
+                -- edges table means a commit written by an older binary is
+                -- walkable too. The walks used to look each parent up through
+                -- this index; they go by primary key now (LIST_COMMITS_DAG_SQL
+                -- says why), so nothing reads it.
                 CREATE INDEX IF NOT EXISTS idx_commits_data_id
                     ON commits USING hash ((data -> 'id'));
 
@@ -1749,6 +1751,90 @@ impl ObjectStore for PostgresStorage {
 
 // ─── CommitStore ────────────────────────────────────────────
 
+/// The first-parent line from commit `$2` in tenant `$1`, at most `$3`
+/// commits, newest first. Each step looks the parent up by primary key, the
+/// way [`LIST_COMMITS_DAG_SQL`] does and for the same reasons.
+const LIST_COMMITS_SQL: &str = "WITH RECURSIVE line(tenant, data, exact, n) AS (
+         SELECT tenant_id, data, exact, 1::BIGINT FROM commits
+         WHERE tenant_id = $1 AND id = $2
+       UNION ALL
+         SELECT line.tenant, parent.data, parent.exact, line.n + 1
+         FROM line
+         CROSS JOIN LATERAL (
+             SELECT string_agg(set_byte(decode('00', 'hex'), 0, b::int), ''::bytea ORDER BY o)
+                 AS id
+             FROM jsonb_array_elements_text(line.data -> 'parents' -> 0)
+                 WITH ORDINALITY AS e(b, o)
+         ) pid
+         CROSS JOIN LATERAL (
+             SELECT c.data, c.exact FROM commits c
+             WHERE c.tenant_id = line.tenant AND c.id = pid.id
+             LIMIT 1
+         ) parent
+         WHERE line.n < $3
+     )
+     SELECT data, exact FROM line ORDER BY n";
+
+/// Every commit reachable from commit `$2` in tenant `$1` over any parent
+/// edge, breadth first, at most `$3` of them. `UNION` keeps each commit once
+/// however many paths reach it, so merge-heavy histories stay linear.
+///
+/// Every step has to be a primary-key lookup, whatever the table's
+/// statistics say. A step that finds the parent through any other index
+/// reads all of the tenant's commits, and the walk goes quadratic. Two plans
+/// did that, taking about 150 s and 246 s for a line of 100,000 commits,
+/// against under a second by primary key:
+///
+/// - With the parent looked up through the `data -> 'id'` index and no
+///   statistics for it (a table not analyzed since the index was made, or
+///   one just loaded), the planner ANDed every step with a scan of the
+///   tenant's `idx_commits_tenant_session`.
+/// - With statistics older than the tenant, `tenant_id = $1` looks like it
+///   matches one row, so every index that starts with `tenant_id` looks as
+///   good as the primary key, and `idx_commits_tenant_xid` won.
+///
+/// So each step turns the parent's id from the commit's JSON (an `ObjectId`
+/// serializes as its 32 bytes, as numbers) into bytes, and compares the
+/// tenant with the one the walk carries from its starting row, not with
+/// `$1`. The planner can't see that value, so it prices a tenant at the
+/// table's average, and only the primary key finds a single row. (The
+/// starting row is one lookup, like `get_commit`.) The lookups go through
+/// `LATERAL ... LIMIT 1`, which keeps each one an index lookup: given a plain
+/// join, the planner may hash the tenant's whole commit table instead.
+/// `reached` is sorted while its rows are narrow, so the commits come out in
+/// walk order without being sorted themselves.
+const LIST_COMMITS_DAG_SQL: &str = "WITH RECURSIVE walk(tenant, id, parents) AS (
+         SELECT tenant_id, id, data -> 'parents' FROM commits
+         WHERE tenant_id = $1 AND id = $2
+       UNION
+         SELECT walk.tenant, parent.id, parent.parents
+         FROM walk
+         CROSS JOIN LATERAL jsonb_array_elements(walk.parents) AS p(id)
+         CROSS JOIN LATERAL (
+             SELECT string_agg(set_byte(decode('00', 'hex'), 0, b::int), ''::bytea ORDER BY o)
+                 AS id
+             FROM jsonb_array_elements_text(p.id) WITH ORDINALITY AS e(b, o)
+         ) pid
+         CROSS JOIN LATERAL (
+             SELECT c.id, c.data -> 'parents' AS parents FROM commits c
+             WHERE c.tenant_id = walk.tenant AND c.id = pid.id
+             LIMIT 1
+         ) parent
+     ),
+     reached AS (
+         SELECT tenant, id, row_number() OVER () AS n
+         FROM (SELECT tenant, id FROM walk LIMIT $3) first
+         ORDER BY n
+     )
+     SELECT found.data, found.exact
+     FROM reached
+     CROSS JOIN LATERAL (
+         SELECT c.data, c.exact FROM commits c
+         WHERE c.tenant_id = reached.tenant AND c.id = reached.id
+         LIMIT 1
+     ) found
+     ORDER BY reached.n";
+
 impl CommitStore for PostgresStorage {
     fn put_commit_traced(
         &self,
@@ -1917,8 +2003,8 @@ impl CommitStore for PostgresStorage {
         })
     }
 
-    /// The first-parent line in one recursive query, instead of one round
-    /// trip per commit.
+    /// The first-parent line in one recursive query ([`LIST_COMMITS_SQL`]),
+    /// instead of one round trip per commit.
     fn list_commits(&self, from: &ObjectId, limit: usize) -> Result<Vec<Commit>, StorageError> {
         if limit == 0 {
             return Ok(Vec::new());
@@ -1927,21 +2013,7 @@ impl CommitStore for PostgresStorage {
             let client = self.client().await?;
             let rows = client
                 .query(
-                    "WITH RECURSIVE line(data, exact, n) AS (
-                         SELECT data, exact, 1::BIGINT FROM commits
-                         WHERE tenant_id = $1 AND id = $2
-                       UNION ALL
-                         SELECT parent.data, parent.exact, line.n + 1
-                         FROM line
-                         CROSS JOIN LATERAL (
-                             SELECT c.data, c.exact FROM commits c
-                             WHERE c.data -> 'id' = line.data -> 'parents' -> 0
-                               AND c.tenant_id = $1
-                             LIMIT 1
-                         ) parent
-                         WHERE line.n < $3
-                     )
-                     SELECT data, exact FROM line ORDER BY n",
+                    LIST_COMMITS_SQL,
                     &[
                         &self.tenant_id,
                         &from.as_bytes().as_slice(),
@@ -1954,39 +2026,16 @@ impl CommitStore for PostgresStorage {
         })
     }
 
-    /// Every parent edge in one recursive query. `UNION` keeps each commit
-    /// once however many paths reach it, so merge-heavy histories stay
-    /// linear, and the walk stops once it has one commit more than `limit`
-    /// (which is how truncation is detected). Commits come out breadth
-    /// first; order within one generation is unspecified. Each parent is
-    /// looked up through `LATERAL ... LIMIT 1`, which keeps the step an index
-    /// lookup: given a plain join, the planner may hash the tenant's whole
-    /// commit table instead.
+    /// Every parent edge in one recursive query ([`LIST_COMMITS_DAG_SQL`]),
+    /// which stops once it has one commit more than `limit` (which is how
+    /// truncation is detected). Commits come out breadth first; order within
+    /// one generation is unspecified.
     fn list_commits_dag(&self, from: &ObjectId, limit: usize) -> Result<CommitWalk, StorageError> {
         let mut commits = self.block_on(async {
             let client = self.client().await?;
             let rows = client
                 .query(
-                    "WITH RECURSIVE walk(id, parents) AS (
-                         SELECT id, data -> 'parents' FROM commits
-                         WHERE tenant_id = $1 AND id = $2
-                       UNION
-                         SELECT parent.id, parent.parents
-                         FROM walk
-                         CROSS JOIN LATERAL jsonb_array_elements(walk.parents) AS p(id)
-                         CROSS JOIN LATERAL (
-                             SELECT c.id, c.data -> 'parents' AS parents FROM commits c
-                             WHERE c.data -> 'id' = p.id AND c.tenant_id = $1
-                             LIMIT 1
-                         ) parent
-                     ),
-                     reached AS (
-                         SELECT id, row_number() OVER () AS n
-                         FROM (SELECT id FROM walk LIMIT $3) first
-                     )
-                     SELECT c.data, c.exact
-                     FROM reached JOIN commits c ON c.tenant_id = $1 AND c.id = reached.id
-                     ORDER BY reached.n",
+                    LIST_COMMITS_DAG_SQL,
                     &[
                         &self.tenant_id,
                         &from.as_bytes().as_slice(),
@@ -5185,5 +5234,134 @@ mod tests {
             pg_reminder_status_to_str(ReminderStatus::InProgress),
             "in_progress"
         );
+    }
+
+    /// Every index a plan (`EXPLAIN (FORMAT JSON)`'s `Plan`) reads, and a
+    /// sequential scan as `seq scan on <table>`, leaving out each recursive
+    /// query's starting row: that's one lookup, not one per step.
+    fn step_scans(plan: &serde_json::Value, scans: &mut Vec<String>) {
+        if let Some(index) = plan["Index Name"].as_str() {
+            scans.push(index.to_string());
+        }
+        if plan["Node Type"] == "Seq Scan" {
+            scans.push(format!("seq scan on {}", plan["Relation Name"]));
+        }
+        let children = plan["Plans"].as_array().map_or(&[][..], Vec::as_slice);
+        let skip = usize::from(plan["Node Type"] == "Recursive Union");
+        for child in children.iter().skip(skip) {
+            step_scans(child, scans);
+        }
+    }
+
+    /// A line of 200 commits with a merge on top, for `storage`'s tenant:
+    /// enough commits for a plan that scans the tenant at each step to show.
+    /// Returns the merge.
+    fn walk_plan_history(storage: &PostgresStorage) -> ObjectId {
+        use agentstategraph_core::{Authority, CommitBuilder, Intent, IntentCategory, Object};
+        let root = storage.put_object(&Object::string("walk-plan")).unwrap();
+        let commit = |i: usize, parents: Vec<ObjectId>| {
+            let c = CommitBuilder::new(
+                root,
+                "agent/walk-plan",
+                Authority::simple("walk-plan"),
+                Intent::new(
+                    IntentCategory::Refine,
+                    format!("{} c{i}", storage.tenant_id),
+                ),
+            )
+            .parents(parents)
+            .build();
+            storage.put_commit(&c).unwrap();
+            c.id
+        };
+        let mut line = commit(0, vec![]);
+        for i in 1..200 {
+            line = commit(i, vec![line]);
+        }
+        let side = commit(200, vec![line]);
+        let head = commit(201, vec![line, side]);
+        assert_eq!(storage.list_commits(&head, 1000).unwrap().len(), 201);
+        let walk = storage.list_commits_dag(&head, usize::MAX).unwrap();
+        assert_eq!(walk.commits.len(), 202);
+        assert!(!walk.truncated);
+        head
+    }
+
+    /// Each step of both walks finds its commit by primary key, whatever the
+    /// statistics say: in a table never analyzed, and for a tenant newer
+    /// than its statistics. Through any other index, a step reads all of the
+    /// tenant's commits and the walk goes quadratic (see
+    /// [`LIST_COMMITS_DAG_SQL`]). Skipped unless `TEST_DATABASE_URL` is set;
+    /// `ASG_REQUIRE_POSTGRES` turns the skip into a failure.
+    #[test]
+    fn walk_steps_find_commits_by_primary_key_whatever_the_statistics() {
+        let url = match std::env::var("TEST_DATABASE_URL") {
+            Ok(u) if !u.is_empty() => u,
+            _ => {
+                let required =
+                    std::env::var("ASG_REQUIRE_POSTGRES").is_ok_and(|v| !v.is_empty() && v != "0");
+                assert!(
+                    !required,
+                    "ASG_REQUIRE_POSTGRES is set, but TEST_DATABASE_URL isn't"
+                );
+                eprintln!("skip: TEST_DATABASE_URL not set");
+                return;
+            }
+        };
+        // A schema of its own, so its tables start without statistics.
+        let schema = format!("walk_plan_{}", uuid::Uuid::new_v4().simple());
+        let in_schema = if url.starts_with("postgres://") || url.starts_with("postgresql://") {
+            let sep = if url.contains('?') { '&' } else { '?' };
+            format!("{url}{sep}options=-c%20search_path%3D{schema}")
+        } else {
+            format!("{url} options='-c search_path={schema}'")
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let admin = rt.block_on(async {
+            let (client, conn) = tokio_postgres::connect(&in_schema, tokio_postgres::NoTls)
+                .await
+                .expect("admin connect");
+            tokio::spawn(conn);
+            client
+        });
+        let sql = |sql: &str| rt.block_on(admin.batch_execute(sql)).unwrap();
+        sql(&format!("CREATE SCHEMA {schema}"));
+        let early = PostgresStorage::connect_tenant_blocking(&in_schema, "early", 1).unwrap();
+        // Statistics come only from the test's own ANALYZE.
+        sql("ALTER TABLE commits SET (autovacuum_enabled = false)");
+
+        let plans_by_primary_key = |when: &str, tenant: &str, head: &ObjectId| {
+            let (tenant, head) = (tenant.to_string(), head.as_bytes().as_slice());
+            for (name, query, limit) in [
+                ("list_commits", LIST_COMMITS_SQL, 1000_i64),
+                ("list_commits_dag", LIST_COMMITS_DAG_SQL, i64::MAX),
+            ] {
+                let row = rt
+                    .block_on(admin.query_one(
+                        &format!("EXPLAIN (FORMAT JSON) {query}"),
+                        &[&tenant, &head, &limit],
+                    ))
+                    .unwrap();
+                let plan: serde_json::Value = row.get(0);
+                let mut scans = Vec::new();
+                step_scans(&plan[0]["Plan"], &mut scans);
+                assert!(!scans.is_empty(), "{when}, {name}: {plan}");
+                assert!(
+                    scans.iter().all(|s| s == "commits_pkey"),
+                    "{when}, {name} steps read more than the primary key: {scans:?}"
+                );
+            }
+        };
+
+        let head = walk_plan_history(&early);
+        plans_by_primary_key("never analyzed", "early", &head);
+
+        sql("ANALYZE commits");
+        let late = PostgresStorage::connect_tenant_blocking(&in_schema, "late", 1).unwrap();
+        let head = walk_plan_history(&late);
+        plans_by_primary_key("analyzed before the tenant", "late", &head);
+
+        drop((early, late));
+        sql(&format!("DROP SCHEMA {schema} CASCADE"));
     }
 }
