@@ -21,32 +21,40 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
     - taints, quarantines and watches;
     - `reminders()`, a `ReminderStore` (`ScopedReminders`) for the caller;
     - sessions: `create_session` (scoped to the handle's namespace), `get_session` and `end_session`;
-    - store-wide work: namespaces, `stats`, history extraction and report, and GC.
+    - the history report, for the handle's namespace;
+    - store-wide work: namespaces, `stats`, history extraction, and GC.
 
     `list_speculations` returns a `Result`. Sync and `cross_namespace_merge` (still refused) stay on `Repository`.
 - **Authorization and audit for every scoped call** (DESIGN.md Plan F t-002). `Repository::guarded(authorizer)` returns a `GuardedRepository`. Its only way in is `scoped(ctx)`, so a call that skips the authorizer doesn't compile. Add a sink with `with_audit_sink`. Every `ScopedRepo` operation, and every operation of its reminder store, goes through one choke point, in this order:
   1. the context's delegation must hold;
-  2. the built-in rules: writes under `/_meta` and reads under `/_meta/_secret` need a `Migrate` intent, and writes to the `_control…` and `remotes/…` refs are refused, whatever the authorizer says;
+  2. the built-in rules: writes under `/_meta` and reads under `/_meta/_secret` need a `Migrate` intent, the `_control…` refs are refused to every operation, and the `remotes/…` refs to writes, whatever the authorizer says;
   3. the `Authorizer` is asked;
   4. the decision is recorded before the operation runs;
   5. an operation that changes state records its outcome after, with the commit it made.
 
   The parts:
-  - **`Authorizer::check(ctx, action, target) -> Decision`.** An `Action` is read, write, speculate, branch, merge, delete-ref, epoch, taint, reminder, session or admin. A `Target` is a namespace, plus a ref, path and id where the operation has them.
+  - **`Authorizer::check(ctx, action, target) -> Decision`.** An `Action` is read, write, speculate, branch, merge, delete-ref, epoch, taint, reminder, session, admin or read-across (t-005). A `Target` is a namespace, plus a ref, path and id where the operation has them.
   - **`Decision::AllowExcept(prefixes)`.** JSON reads, path lists, search hits, diffs, merge previews and taint lists come back without the excepted subtrees. An operation that can't redact (a read of a whole `Object`, a write over an excepted path, a merge, `stats`) is refused when it would touch one. `AllowAll` and `DenyAll` are provided.
   - **`AuditSink::record(event)`.** It receives an `AuditEvent` holding the operation, action, target, context (with its request id), decision and outcome. The outcome is `Allowed`, `Denied`, `Succeeded { commit }` or `Failed { code }`. `NoAudit` and `MemoryAuditSink` are provided.
   - **No audit, no operation** (decided 2026-10-29). If the sink can't record an allowed operation, the operation doesn't run and fails with `RepoError::AuditFailed`. `with_best_effort_audit` runs it anyway and logs the failure. A failure to record an outcome is logged, since the change has happened.
   - **Errors.** `RepoError::Denied { action, reason }` (code `denied`) and `RepoError::AuditFailed` (code `audit_failed`). A built-in rule refuses with the error a plain call gets: `ReservedPath` or `ReservedRef`.
 
   A plain `Repository`'s handles go through the same choke point, allowing everything and recording nothing, so plain use is unchanged. A test reads `scoped.rs` for every operation and requires each to fail under `DenyAll`, change nothing, and leave a `Denied` record, so a new operation without a check fails CI.
+- **A handle's reads stay in its namespace** (DESIGN.md Plan F t-005).
+  - **Commit ids and prefixes.** A handle resolves a commit id or prefix only to a commit its namespace's refs reach, or once reached. That covers every way of naming one: `get` and `get_json`, `head`, `log`, `diff`, a branch's base, a merge's source, a speculation's base, `get_commit` and `commit_trace`. A prefix counts only the namespace's commits, so one elsewhere doesn't make it ambiguous. Plain calls resolve over the whole store, as before.
+  - **`Action::ReadAcross`.** A commit outside the namespace resolves only if the authorizer allows `ReadAcross`. Refused, it reads as not found (`CommitNotFound`, or `None` from `get_commit` and `commit_trace`), and the refusal is recorded. A plain repository's handles allow it, as they allow everything.
+  - **The namespace commit index.** Each namespace's set of commits is kept in the store, so a lookup is one query, not a walk of the history: a walk over 100,000 commits took 0.43 s on SQLite and 175 s on Postgres. The first handle in a namespace builds the set with one walk. After that, every ref move through the repository adds to it, and a ref moved any other way (sync, an older build) is taken in by the next lookup that misses. `delete_namespace` drops the set. `RefStore` gains `namespace_index_supported`, `namespace_index_is_built`, `namespace_index_missing`, `namespace_index_add` and `namespace_index_prefix`. Their defaults keep no index, so a custom backend still compiles, and the repository walks the namespace's refs for it. `MemoryStorage::without_namespace_index()` makes a store that behaves that way.
+  - **Schema.** SQLite version 2 and Postgres version 8 add `namespace_commits` and `namespace_commits_built` (on Postgres, with the tenant policy). Both are expand migrations, so an older build keeps working on the database.
+  - **Epochs.** A handle's `get_epoch`, `export_epoch`, `seal_epoch` and `archive_epoch` take only an epoch of its namespace. Another namespace's reads as not found.
 - **`CallContext` gains `namespace`, `session`, `epoch` and `request_id`,** with `with_namespace`, `with_session`, `with_epoch` and `with_request_id`. `request_id` is only carried for now, for the audit sink to come (Plan F t-002).
 - **`CallContext::stamp(options)`** puts a context's agent, authority and device on any `CommitOptions`. The intent, reasoning, confidence and tool calls are kept. `commit_options` now uses it.
 - **`CallContext::check_delegation(now)` and `RepoError::InvalidContext` (code `invalid_context`).** A delegation chain must lead from the principal to the agent with every link connected and none expired. A handle checks this when it's made and before each operation, reads included. A context that names a namespace other than its session's is refused the same way. Only the chain's shape and expiry are checked. Whether a link's scope allows an operation is for the authorizer (t-002).
 
 ### Changed
+- **A handle can't name the control refs at all** (t-005). `_control…` holds every namespace's taints, reminders and epochs, so reading it is refused with `ReservedRef` too, wherever a ref is named. `ScopedRepo::history_report` drops its `namespace` argument: it reports the handle's namespace, as `Action::Read`, or `Action::Admin` with `store`.
 - **`SpeculationManager`'s public methods act only on speculations without an owner,** which are the only kind a plain `Repository` makes. `list` leaves out the ones scoped handles own, and `count` still counts all of them. Code that drives a `SpeculationManager` directly sees no change.
 
-Not in this release: keeping commit-id reads inside a namespace (t-005), a policy-backed authorizer with in-process Cedar (t-004), sync through a guarded repository, and the MCP, HTTP, FFI and binding surfaces, which still use `fork_namespace` per call (t-007). `TaskStore` and `PolicyStore` take a `Repository`, so they still write in its namespace.
+Not in this release: a policy-backed authorizer with in-process Cedar (t-004), sync through a guarded repository, and the MCP, HTTP, FFI and binding surfaces, which still use `fork_namespace` per call (t-007). Taints and reminders don't record a namespace, so a handle still lists every namespace's. `TaskStore` and `PolicyStore` take a `Repository`, so they still write in its namespace.
 
 ## [v1.7.0] — 2026-11-27
 

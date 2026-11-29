@@ -23,9 +23,9 @@
 //! 1. **Delegation.** The context's delegation must still hold
 //!    ([`CallContext::check_delegation`]).
 //! 2. **Built-in rules.** Writes under `/_meta` need a `Migrate` intent, as
-//!    do reads under `/_meta/_secret`. Writes to the reserved refs
-//!    (`_control…`, `remotes/…`) are refused. These rules hold whatever the
-//!    authorizer says.
+//!    do reads under `/_meta/_secret`. The control refs (`_control…`) are
+//!    refused to every operation, and the tracking refs (`remotes/…`) to
+//!    writes. These rules hold whatever the authorizer says.
 //! 3. **The authorizer**, given the action and target.
 //! 4. **The decision is recorded** before the operation runs. Under
 //!    [`AuditMode::Required`], the default, an allowed operation whose
@@ -74,6 +74,11 @@ pub enum Action {
     Session,
     /// Store-wide work: namespaces, GC, history extraction, stats.
     Admin,
+    /// Read a commit outside the handle's namespace, named by its id or an
+    /// id prefix (DESIGN.md Plan F t-005). Asked when a commit the caller
+    /// names isn't one the namespace's refs reach. The target's id is what
+    /// the caller named. Refused, the commit reads as not found.
+    ReadAcross,
 }
 
 impl Action {
@@ -91,6 +96,7 @@ impl Action {
             Action::Reminder => "reminder",
             Action::Session => "session",
             Action::Admin => "admin",
+            Action::ReadAcross => "read_across",
         }
     }
 }
@@ -114,9 +120,9 @@ pub struct Target {
     /// The state path read or written, when there is one. `None` for an
     /// operation over a whole tree (a merge, a diff, a search).
     pub path: Option<String>,
-    /// The epoch, taint, reminder or session id, the speculation handle, or
-    /// the other ref of a branch, merge or diff, when the operation names
-    /// one.
+    /// The epoch, taint, reminder or session id, the speculation handle, the
+    /// other ref of a branch, merge or diff, or the commit id or prefix an
+    /// [`Action::ReadAcross`] names, when the operation names one.
     pub id: Option<String>,
 }
 
@@ -443,9 +449,10 @@ fn builtin_rule(
         action,
         Action::Write | Action::Merge | Action::Branch | Action::DeleteRef | Action::Taint
     );
-    if moves_a_ref
-        && let Some(ref_name) = &target.ref_name
-        && (ref_name.starts_with("_control") || ref_name.starts_with("remotes/"))
+    // The control refs hold every namespace's records, so a handle can't
+    // read them either. Tracking refs are the namespace's own: read-only.
+    if let Some(ref_name) = &target.ref_name
+        && (ref_name.starts_with("_control") || (moves_a_ref && ref_name.starts_with("remotes/")))
     {
         return Some((
             RepoError::ReservedRef(ref_name.clone()),
@@ -775,8 +782,13 @@ mod tests {
         assert!(read("/_meta/_secret/k", None).is_some());
         assert!(read("/_meta/_secret/k", Some(&IntentCategory::Migrate)).is_none());
         assert!(read("/_meta/schema_version", None).is_none());
+        // The control refs hold every namespace's records: not even a read.
         let control = Target::new(Namespace::default_ns()).with_ref("_control");
         assert!(builtin_rule(Action::Write, &control, None).is_some());
-        assert!(builtin_rule(Action::Read, &control, None).is_none());
+        assert!(builtin_rule(Action::Read, &control, None).is_some());
+        // A tracking ref is the namespace's own, read-only.
+        let tracking = Target::new(Namespace::default_ns()).with_ref("remotes/origin/main");
+        assert!(builtin_rule(Action::Write, &tracking, None).is_some());
+        assert!(builtin_rule(Action::Read, &tracking, None).is_none());
     }
 }

@@ -43,6 +43,16 @@ pub struct MemoryStorage {
     taints: RwLock<Vec<Taint>>,
     /// Reminders delegated to the in-crate memory store.
     pub(crate) reminders: MemoryReminderStore,
+    /// Each namespace's commit set (Plan F t-005), or `None` for a store
+    /// made without the index.
+    namespace_commits: Option<RwLock<HashMap<String, NamespaceSet>>>,
+}
+
+/// One namespace's commits, and whether the set has been built.
+#[derive(Default)]
+struct NamespaceSet {
+    built: bool,
+    ids: std::collections::BTreeSet<ObjectId>,
 }
 
 impl MemoryStorage {
@@ -61,6 +71,17 @@ impl MemoryStorage {
             commit_traces: RwLock::new(HashMap::new()),
             taints: RwLock::new(Vec::new()),
             reminders: MemoryReminderStore::new(),
+            namespace_commits: Some(RwLock::new(HashMap::new())),
+        }
+    }
+
+    /// A store that doesn't keep the namespace commit index, as a backend
+    /// without one behaves: a scoped read walks the namespace's refs
+    /// instead.
+    pub fn without_namespace_index() -> Self {
+        Self {
+            namespace_commits: None,
+            ..Self::new()
         }
     }
 
@@ -418,7 +439,90 @@ impl RefStore for MemoryStorage {
                 .unwrap()
                 .retain(|(ns, _), _| ns != &ns_str);
         }
+        if let Some(sets) = &self.namespace_commits {
+            sets.write()
+                .map_err(|e| StorageError::Backend(e.to_string()))?
+                .remove(namespace.as_str());
+        }
         Ok(existed)
+    }
+
+    fn namespace_index_supported(&self) -> bool {
+        self.namespace_commits.is_some()
+    }
+
+    fn namespace_index_is_built(&self, namespace: &Namespace) -> Result<bool, StorageError> {
+        let Some(sets) = &self.namespace_commits else {
+            return Ok(false);
+        };
+        let sets = sets
+            .read()
+            .map_err(|e| StorageError::Backend(e.to_string()))?;
+        Ok(sets.get(namespace.as_str()).is_some_and(|set| set.built))
+    }
+
+    fn namespace_index_missing(
+        &self,
+        namespace: &Namespace,
+        ids: &[ObjectId],
+    ) -> Result<Vec<ObjectId>, StorageError> {
+        let Some(sets) = &self.namespace_commits else {
+            return Ok(ids.to_vec());
+        };
+        let sets = sets
+            .read()
+            .map_err(|e| StorageError::Backend(e.to_string()))?;
+        let set = sets.get(namespace.as_str());
+        Ok(ids
+            .iter()
+            .filter(|id| !set.is_some_and(|set| set.ids.contains(*id)))
+            .copied()
+            .collect())
+    }
+
+    fn namespace_index_add(
+        &self,
+        namespace: &Namespace,
+        ids: &[ObjectId],
+        built: bool,
+    ) -> Result<(), StorageError> {
+        let Some(sets) = &self.namespace_commits else {
+            return Ok(());
+        };
+        let mut sets = sets
+            .write()
+            .map_err(|e| StorageError::Backend(e.to_string()))?;
+        let set = sets.entry(namespace.as_str().to_string()).or_default();
+        set.ids.extend(ids.iter().copied());
+        set.built |= built;
+        Ok(())
+    }
+
+    fn namespace_index_prefix(
+        &self,
+        namespace: &Namespace,
+        hex_prefix: &str,
+        limit: usize,
+    ) -> Result<Vec<ObjectId>, StorageError> {
+        let (Some(sets), Some((low, high))) = (
+            &self.namespace_commits,
+            crate::traits::hex_prefix_range(hex_prefix),
+        ) else {
+            return Ok(Vec::new());
+        };
+        let sets = sets
+            .read()
+            .map_err(|e| StorageError::Backend(e.to_string()))?;
+        Ok(sets
+            .get(namespace.as_str())
+            .map(|set| {
+                set.ids
+                    .range(ObjectId::from_bytes(low)..=ObjectId::from_bytes(high))
+                    .take(limit)
+                    .copied()
+                    .collect()
+            })
+            .unwrap_or_default())
     }
 }
 

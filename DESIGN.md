@@ -730,6 +730,62 @@ outcome record can't undo the change, so its failure is logged.
 - Reads need a live delegation too, since every operation goes through the
   same check.
 
+*Then (t-005): reads stay in the namespace.* A handle resolves a commit id
+or prefix only to a commit its namespace's refs reach, or once reached.
+- **Measured first.** On a chain of 100,000 commits, the store's DAG walk
+  (`list_commits_dag`) over the whole chain, which is what a miss costs,
+  took 0.43 s on SQLite and 175 s on Postgres; to depth 50,000 it took
+  0.21 s and 1.2 s. A point lookup took 2.7 µs and 130 µs, and today's
+  prefix scan, which loads every commit id, 80 ms and 100 ms. A caller
+  probing another namespace pays for misses, so a walk per resolution was
+  out (`namespace_walk_bench.rs`, run by hand).
+- **The index.** `RefStore::namespace_index_*` keeps each namespace's set:
+  every commit one of its refs has reached. Memory, SQLite (schema 2) and
+  Postgres (schema 8, with the tenant policy) keep it; a backend that
+  doesn't says so, and the repository walks the namespace's refs instead,
+  which finds only what a ref reaches now.
+  - It's closed under parents. A walk adds a commit only with every ancestor
+    of it the set lacks, in one call, so a walk from a moved ref stops at the
+    first commit already there.
+  - The first handle in a namespace builds its set (one walk of its
+    history; each later handle asks only whether it's built). From then on
+    each ref move through the repository adds what the ref now reaches:
+    `guarded_set_ref`, `advance_ref`, `fast_forward_ref`, `branch`, `init`.
+    So a deleted branch's or rewound ref's commits stay readable to the
+    namespace that made them. A namespace no handle has used costs a write
+    one lookup.
+  - A ref moved another way (sync, another build, a raw `set_ref`) is taken
+    in by the next lookup that misses: it walks from the namespace's refs
+    until it meets the set. A commit such a move reached and that no ref
+    reaches by then isn't in the set.
+  - `delete_namespace` drops the set, so a namespace made again under the
+    name starts with nothing. A GC sweep can leave rows for commits it took;
+    a lookup checks the store holds the commit.
+  - It's an expand migration: an older build ignores the tables, and its ref
+    moves are caught up as above.
+- **Across namespaces: `Action::ReadAcross`.** A commit the store holds but
+  the namespace doesn't reach resolves only if the authorizer allows
+  `ReadAcross`, with the handle's namespace and what the caller named as the
+  target. Refused, it reads as not found (`CommitNotFound`, or `None` from
+  `get_commit`), and the refusal is recorded. A prefix counts the
+  namespace's commits first, so a commit elsewhere never makes one of the
+  caller's ambiguous. A plain repository's handles allow it, as they allow
+  everything.
+- **The control refs can't be named.** `_control…` holds every namespace's
+  taints, reminders and epochs, so the built-in rules refuse it to every
+  action, and a view's resolver refuses it wherever a ref is named (a
+  merge's source, a diff's other side, a branch's base). Its commits are in
+  no namespace's set.
+- **Epochs, sessions and history.** A handle's `get_epoch`, `export_epoch`,
+  `seal_epoch` and `archive_epoch` take only an epoch of its namespace;
+  another's reads as not found. Sessions were already the namespace's own
+  (t-002). `history_report` covers the namespace's commits, and with `store`
+  (the store's shape) it's `Action::Admin`.
+- **Not done: taints and reminders.** Neither records a namespace, so a
+  handle lists every namespace's, and a taint on a path applies in every
+  namespace. Filtering them needs a namespace on each record and in the
+  tables (a schema change), so it's its own task, t-011.
+
 - **`ScopedRepo`** exposes the `Repository` operations. Every one of
   them:
   - fills provenance from the context (principal, agent, delegation,
@@ -777,7 +833,7 @@ outcome record can't undo the change, so its failure is logged.
 | t-002 | **`Authorizer` and `AuditSink`, behind one choke point.** Define both traits. The defaults allow everything and record nothing. Route every `ScopedRepo` operation through a single internal enforcement path, and re-express the reserved-path guards as built-in rules there. Add the enforcement mode (`ContextRequired`). **Coverage test:** with a deny-all authorizer, every public operation must fail, enumerated so that a new method without a check fails the test. An audit failure fails the operation, and a host can configure best effort instead (decided 2026-10-29). *As built (unreleased):* see "Then (t-002)" above. The enforcement mode is the `GuardedRepository` type rather than a runtime `ContextRequired` (decided 2026-11-28). | 1 |
 | t-003 | **Several stores per process.** Add a `StoreProvider` trait, `open(store_id) -> Arc<Repository>`, with two implementations. **Postgres:** one shared pool; each store is a cheap view keyed by the existing `tenant_id` column; each transaction sets `SET LOCAL app.store_id`; Row-Level Security policies on every table, under an app role without `BYPASSRLS`, so a query that forgets the filter returns nothing. **SQLite:** one file per store under a directory. Bound per-store in-memory state (watchers, speculations) with eviction. Builds on Plan D t-004 (transactions). Plan G's reference hub uses the Postgres half. *As built, the Postgres half:* `PostgresStorage::for_tenant` opens a store on the shared pool (1.4.2). Row-level security checks `asg.tenant`, which every checkout sets for the session, not per transaction, since most statements run outside one; the policies are off until `set_row_security` switches them on per database. *Decided 2026-10-29:* that half is all of it; the trait, the SQLite file per store and the bounded per-store state are dropped, and hosts cache stores themselves. | 1 |
 | t-004 | **Policy-backed `Authorizer`.** An `Authorizer` implementation backed by the policy crate, with Cedar evaluated in-process through the `cedar-policy` crate instead of the `cedar` CLI (today one subprocess per evaluation, `agentstategraph-policy-cedar/src/lib.rs:169`). Pass real principal attributes and groups from the context instead of an empty `Agent::"<id>"`. Make `/policies` a protected path that only policy APIs can write. | 2 |
-| t-005 | **Namespace read isolation.** Commit-id and prefix resolution only sees commits reachable from the context's namespace, through a commit → namespace index maintained on ref moves; measure it against a reachability walk first. Filter sessions, history rollups and control-ref records (Plan G t-001) by namespace. Make cross-namespace reads an explicit authorizer action. | 2 |
+| t-005 | **Namespace read isolation.** Commit-id and prefix resolution only sees commits reachable from the context's namespace, through a commit → namespace index maintained on ref moves; measure it against a reachability walk first. Filter sessions, history rollups and control-ref records (Plan G t-001) by namespace. Make cross-namespace reads an explicit authorizer action. *As built (unreleased):* see "Then (t-005)" above. Taints and reminders don't record a namespace, so filtering them is t-011. | 2 |
 | t-006 | **Host-friendly performance.** Add an async facade (`AsyncRepository`) that runs operations on a blocking pool, so tokio hosts don't stall reactor threads. Plan D t-002 already frees storage from the caller's runtime. Bound the per-write epoch-seal check: index sealed commits and check only the commits a ref move would orphan, instead of scanning every epoch and walking the reachable graph (`repo.rs:3085-3129`). Add generation numbers to the commit graph so merge-base and bounded walks stop early. *Partly built (2026-11-07):* the seal check now runs only for a move that could orphan a sealed commit: one of `main` onto a commit that isn't its head or built on it (`seal_check_needed`). A write to any other ref, or a commit on `main`'s head, skips it. Before that it cost every write 0.5 s on a 2.5 GB store with 364 epochs, and up to 1.6 s where seals bound. A rewind still scans every epoch and walks the graph, and the async facade and generation numbers aren't built. | 2 |
 | t-007 | **Context through the surfaces.** The MCP server builds a context per call (namespace from the argument, not `fork_namespace`), and so does the HTTP server (principal from the authenticated key, Plan E t-006). Expose `scoped` in the FFI and language bindings once the Rust API settles. ASG's own server stays a single-store reference server, but it uses the same API. | 2 |
 | t-008 | **Store lifecycle.** Export and import a whole store (reusing Plan G's bundle format); purge a store (delete every row for its id, which is clean because dedup is per store); history retention with sealed epochs exempt. Erasing *part* of a store (one person's data) conflicts with content-addressed, sealed history, so it uses redaction commits plus GC: the commit removes the data, history is rewritten past it, and GC drops what's unreachable (decided 2026-10-29). *As built:* `Repository::export_store` writes every ref in every namespace as a Plan G bundle, with the commits they reach and the objects their trees need, so taints, reminders and epochs go too, on `_control`; the control ref's bookkeeping refs, sessions, the search index and history rollups stay behind. `Repository::import_store` stores what the bundle reader verifies, moves no ref until the whole bundle is read and every ref's commit is there with its whole tree, refuses a ref that already points elsewhere, then rebuilds the taint, reminder and epoch tables from the imported control ref. Retention is Plan B's `gc_sweep` with a `RetentionPolicy`, which keeps sealed epochs' commits; an export of a swept store carries the commits whose trees a sweep took without them (`missing_set` reports them as `pruned`). Purge stays the host's (`ctxone-hub tenant purge`), and partial erasure isn't built. | 3 |

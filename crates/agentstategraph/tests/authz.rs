@@ -303,7 +303,7 @@ fn every_operation() -> Vec<(&'static str, Op)> {
         ("extract_history", op(|s, _| s.extract_history(100))),
         (
             "history_report",
-            op(|s, _| s.history_report(None, "day", 5, false, false)),
+            op(|s, _| s.history_report("day", 5, false, false)),
         ),
         ("gc_dry_run", op(|s, _| s.gc_dry_run())),
         (
