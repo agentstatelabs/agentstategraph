@@ -7,6 +7,30 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Added
+- **`Repository::scoped(context)` returns a `ScopedRepo`, one caller's handle on a shared repository** (DESIGN.md Plan F t-001). A host serving many users and agents from one process builds a `CallContext` from what it has verified, and makes a handle per call or per caller. The handle is cheap, and shares the repository's storage and speculations.
+  - **Where it acts.** A handle works in the context's namespace. Without one, it uses the session's namespace when the session has one, else the repository's configured namespace. Its commits join the context's session and epoch. The repository's active session and epoch, set with `set_active_session` and `set_active_epoch`, are now only the default for plain calls: no scoped call sees them. Two callers' handles don't affect each other's reads, writes or speculations.
+  - **Who a commit is from.** Every commit a handle makes records the context's agent, principal, delegation chain and device. This replaces whatever the call's `CommitOptions` named, and is done before the taint check, so a call can't name another agent to get past a quarantine. Merges, speculation commits, taints, epochs and reminders are stamped the same way. This wires the delegation model in (Plan C t-004): commits record the chain, and a handle refuses one that doesn't hold.
+  - **Speculations are the caller's own.** One made through a handle belongs to its principal in its namespace. Any handle for that principal and namespace can reach it, so a namespaced speculation outlives the call that made it. No other caller can reach it, and neither can a plain call. A plain call's speculations are likewise invisible to handles. The limit of 1,024 live speculations now counts each owner separately. Another caller's failed `discard_speculation` or `commit_speculation` on a handle no longer drops the speculation's GC pins.
+  - **Operations.** A handle covers:
+    - state reads and writes;
+    - branches and merges;
+    - speculations;
+    - history: log, query, blame, commit graph, intent tree;
+    - epochs (`create_epoch`, `seal_epoch` and `archive_epoch` commit as the caller);
+    - taints, quarantines and watches;
+    - `reminders()`, a `ContextReminderStore` for the caller.
+
+    Store-wide operations stay on `Repository`: GC, history extraction, namespaces and sync. So does `cross_namespace_merge`, which is still refused.
+- **`CallContext` gains `namespace`, `session`, `epoch` and `request_id`,** with `with_namespace`, `with_session`, `with_epoch` and `with_request_id`. `request_id` is only carried for now, for the audit sink to come (Plan F t-002).
+- **`CallContext::stamp(options)`** puts a context's agent, authority and device on any `CommitOptions`. The intent, reasoning, confidence and tool calls are kept. `commit_options` now uses it.
+- **`CallContext::check_delegation(now)` and `RepoError::InvalidContext` (code `invalid_context`).** A delegation chain must lead from the principal to the agent with every link connected and none expired. A handle checks this when it's made and before each write. Reads don't need a live delegation. A context that names a namespace other than its session's is refused the same way. Only the chain's shape and expiry are checked. Whether a link's scope allows an operation is for the authorizer (t-002).
+
+### Changed
+- **`SpeculationManager`'s public methods act only on speculations without an owner,** which are the only kind a plain `Repository` makes. `list` leaves out the ones scoped handles own, and `count` still counts all of them. Code that drives a `SpeculationManager` directly sees no change.
+
+Not in this release: authorization (Plan F t-002), keeping commit-id reads inside a namespace (t-005), and the MCP, HTTP, FFI and binding surfaces, which still use `fork_namespace` per call (t-007). `TaskStore` and `PolicyStore` take a `Repository`, so they still write in its namespace.
+
 ## [v1.7.0] — 2026-11-27
 
 Taints, epochs and reminders can commit as a caller, so their commits carry its device too, as plan and policy commits have since 1.6.0 (DESIGN.md Plan F). Nothing existing changes.
