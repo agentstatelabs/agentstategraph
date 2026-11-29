@@ -15,6 +15,7 @@
 //! let mut repo = Repository::new(Box::new(storage));
 //! ```
 
+pub mod authz;
 pub mod context;
 pub mod control;
 pub mod control_repo;
@@ -35,13 +36,17 @@ pub use agentstategraph_storage as storage;
 
 // Re-export primary types
 pub use agentstategraph_storage::CommitTrace;
+pub use authz::{
+    Action, AllowAll, AuditError, AuditEvent, AuditMode, AuditOutcome, AuditSink, Authorizer,
+    Decision, DenyAll, GuardedRepository, MemoryAuditSink, NoAudit, Target,
+};
 pub use context::CallContext;
 pub use control_repo::ControlReport;
 pub use repo::{
     CommitOptions, ContextReminderStore, HistoryExtractReport, META_PATH_PREFIX,
     META_SCHEMA_VERSION_PATH, RepoError, Repository, RetentionPolicy, SCHEMA_VERSION,
 };
-pub use scoped::ScopedRepo;
+pub use scoped::{ScopedReminders, ScopedRepo};
 pub use session::{CreateSessionParams, Session, SessionError, SessionManager};
 pub use speculation::{SpecComparison, SpecHandle, SpeculationManager};
 pub use telemetry::{emit_commit_events, link_commits_to_traces};

@@ -496,6 +496,19 @@ pub enum RepoError {
     #[error("invalid call context: {0}")]
     InvalidContext(String),
 
+    /// A scoped call the [`crate::authz::Authorizer`] refused (DESIGN.md
+    /// Plan F t-002).
+    #[error("{action} denied: {reason}")]
+    Denied {
+        action: crate::authz::Action,
+        reason: String,
+    },
+
+    /// A scoped call allowed but not run, because the audit sink couldn't
+    /// record it and audit is required (see [`crate::authz::AuditMode`]).
+    #[error("audit failed, so the operation didn't run: {0}")]
+    AuditFailed(String),
+
     #[error("taint hook rejected write{}: {source}", match .taint_id {
         Some(id) => format!(" (taint: {id})"),
         None => String::new(),
@@ -536,6 +549,8 @@ impl RepoError {
             RepoError::NamespaceNotFound(_) => "namespace_not_found",
             RepoError::CrossNamespaceAccessDenied => "cross_namespace_denied",
             RepoError::InvalidContext(_) => "invalid_context",
+            RepoError::Denied { .. } => "denied",
+            RepoError::AuditFailed(_) => "audit_failed",
             RepoError::Taint { .. } => "taint_blocked",
         }
     }
@@ -728,6 +743,15 @@ impl Repository {
     /// or when the context names a namespace other than its session's.
     /// Cheap: it shares this repository's storage and speculations.
     pub fn scoped(&self, context: CallContext) -> Result<ScopedRepo, RepoError> {
+        self.scoped_with(context, crate::authz::Guard::open())
+    }
+
+    /// [`Self::scoped`], with `guard` at the handle's choke point.
+    pub(crate) fn scoped_with(
+        &self,
+        context: CallContext,
+        guard: crate::authz::Guard,
+    ) -> Result<ScopedRepo, RepoError> {
         context.check_delegation(chrono::Utc::now())?;
         let session_namespace = match &context.session {
             Some(id) => self
@@ -762,7 +786,7 @@ impl Repository {
             branch_refs_only: self.branch_refs_only,
             context: Some(Arc::new(context)),
         };
-        Ok(ScopedRepo::new(Arc::new(view)))
+        Ok(ScopedRepo::new(Arc::new(view), guard))
     }
 
     /// Whose speculations this value uses: a scoped view's caller in its

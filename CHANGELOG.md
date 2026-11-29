@@ -19,17 +19,34 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
     - history: log, query, blame, commit graph, intent tree;
     - epochs (`create_epoch`, `seal_epoch` and `archive_epoch` commit as the caller);
     - taints, quarantines and watches;
-    - `reminders()`, a `ContextReminderStore` for the caller.
+    - `reminders()`, a `ReminderStore` (`ScopedReminders`) for the caller;
+    - sessions: `create_session` (scoped to the handle's namespace), `get_session` and `end_session`;
+    - store-wide work: namespaces, `stats`, history extraction and report, and GC.
 
-    Store-wide operations stay on `Repository`: GC, history extraction, namespaces and sync. So does `cross_namespace_merge`, which is still refused.
+    `list_speculations` returns a `Result`. Sync and `cross_namespace_merge` (still refused) stay on `Repository`.
+- **Authorization and audit for every scoped call** (DESIGN.md Plan F t-002). `Repository::guarded(authorizer)` returns a `GuardedRepository`. Its only way in is `scoped(ctx)`, so a call that skips the authorizer doesn't compile. Add a sink with `with_audit_sink`. Every `ScopedRepo` operation, and every operation of its reminder store, goes through one choke point, in this order:
+  1. the context's delegation must hold;
+  2. the built-in rules: writes under `/_meta` and reads under `/_meta/_secret` need a `Migrate` intent, and writes to the `_control…` and `remotes/…` refs are refused, whatever the authorizer says;
+  3. the `Authorizer` is asked;
+  4. the decision is recorded before the operation runs;
+  5. an operation that changes state records its outcome after, with the commit it made.
+
+  The parts:
+  - **`Authorizer::check(ctx, action, target) -> Decision`.** An `Action` is read, write, speculate, branch, merge, delete-ref, epoch, taint, reminder, session or admin. A `Target` is a namespace, plus a ref, path and id where the operation has them.
+  - **`Decision::AllowExcept(prefixes)`.** JSON reads, path lists, search hits, diffs, merge previews and taint lists come back without the excepted subtrees. An operation that can't redact (a read of a whole `Object`, a write over an excepted path, a merge, `stats`) is refused when it would touch one. `AllowAll` and `DenyAll` are provided.
+  - **`AuditSink::record(event)`.** It receives an `AuditEvent` holding the operation, action, target, context (with its request id), decision and outcome. The outcome is `Allowed`, `Denied`, `Succeeded { commit }` or `Failed { code }`. `NoAudit` and `MemoryAuditSink` are provided.
+  - **No audit, no operation** (decided 2026-10-29). If the sink can't record an allowed operation, the operation doesn't run and fails with `RepoError::AuditFailed`. `with_best_effort_audit` runs it anyway and logs the failure. A failure to record an outcome is logged, since the change has happened.
+  - **Errors.** `RepoError::Denied { action, reason }` (code `denied`) and `RepoError::AuditFailed` (code `audit_failed`). A built-in rule refuses with the error a plain call gets: `ReservedPath` or `ReservedRef`.
+
+  A plain `Repository`'s handles go through the same choke point, allowing everything and recording nothing, so plain use is unchanged. A test reads `scoped.rs` for every operation and requires each to fail under `DenyAll`, change nothing, and leave a `Denied` record, so a new operation without a check fails CI.
 - **`CallContext` gains `namespace`, `session`, `epoch` and `request_id`,** with `with_namespace`, `with_session`, `with_epoch` and `with_request_id`. `request_id` is only carried for now, for the audit sink to come (Plan F t-002).
 - **`CallContext::stamp(options)`** puts a context's agent, authority and device on any `CommitOptions`. The intent, reasoning, confidence and tool calls are kept. `commit_options` now uses it.
-- **`CallContext::check_delegation(now)` and `RepoError::InvalidContext` (code `invalid_context`).** A delegation chain must lead from the principal to the agent with every link connected and none expired. A handle checks this when it's made and before each write. Reads don't need a live delegation. A context that names a namespace other than its session's is refused the same way. Only the chain's shape and expiry are checked. Whether a link's scope allows an operation is for the authorizer (t-002).
+- **`CallContext::check_delegation(now)` and `RepoError::InvalidContext` (code `invalid_context`).** A delegation chain must lead from the principal to the agent with every link connected and none expired. A handle checks this when it's made and before each operation, reads included. A context that names a namespace other than its session's is refused the same way. Only the chain's shape and expiry are checked. Whether a link's scope allows an operation is for the authorizer (t-002).
 
 ### Changed
 - **`SpeculationManager`'s public methods act only on speculations without an owner,** which are the only kind a plain `Repository` makes. `list` leaves out the ones scoped handles own, and `count` still counts all of them. Code that drives a `SpeculationManager` directly sees no change.
 
-Not in this release: authorization (Plan F t-002), keeping commit-id reads inside a namespace (t-005), and the MCP, HTTP, FFI and binding surfaces, which still use `fork_namespace` per call (t-007). `TaskStore` and `PolicyStore` take a `Repository`, so they still write in its namespace.
+Not in this release: keeping commit-id reads inside a namespace (t-005), a policy-backed authorizer with in-process Cedar (t-004), sync through a guarded repository, and the MCP, HTTP, FFI and binding surfaces, which still use `fork_namespace` per call (t-007). `TaskStore` and `PolicyStore` take a `Repository`, so they still write in its namespace.
 
 ## [v1.7.0] — 2026-11-27
 

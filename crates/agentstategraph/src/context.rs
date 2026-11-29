@@ -161,7 +161,7 @@ impl CallContext {
     /// the principal to the agent: the first link from the principal, each
     /// link to the next one's `from`, and the last to the agent. A link that
     /// expired at or before `now` breaks it. A scoped call checks this when
-    /// it starts and before each commit, so a commit never records a chain
+    /// it starts and before each operation, so a commit never records a chain
     /// that doesn't hold.
     ///
     /// This checks the chain's shape, not what each link's scope allows:
