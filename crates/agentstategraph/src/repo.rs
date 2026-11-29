@@ -104,6 +104,19 @@ pub fn is_tracking_ref(name: &str) -> bool {
     name.starts_with(TRACKING_PREFIX)
 }
 
+/// The one commit in `matches` for the prefix `named`, else not found or
+/// ambiguous.
+fn unique_prefix_match(named: &str, matches: Vec<ObjectId>) -> Result<ObjectId, RepoError> {
+    match matches.len() {
+        0 => Err(RepoError::CommitNotFound(named.to_string())),
+        1 => Ok(matches[0]),
+        n => Err(RepoError::AmbiguousCommitPrefix {
+            prefix: named.to_string(),
+            count: n,
+        }),
+    }
+}
+
 /// Refuse an ordinary write to the control ref or a ref beside it, or to a
 /// remote-tracking ref.
 fn refuse_reserved_ref(name: &str) -> Result<(), RepoError> {
@@ -180,6 +193,10 @@ pub struct Repository {
     /// provenance, and it uses only the caller's speculations. `None` for a
     /// plain repository.
     context: Option<Arc<CallContext>>,
+    /// A scoped view's choke point, for the checks a view makes itself: a
+    /// read of a commit outside its namespace ([`crate::Action::ReadAcross`]).
+    /// `None` for a plain repository.
+    guard: Option<crate::authz::Guard>,
     /// Configured namespace for this repository instance. The active session's
     /// `scope_namespace` takes priority when resolving the effective namespace
     /// (see `active_namespace()`). Defaults to `Namespace::default_ns()`.
@@ -667,6 +684,7 @@ impl Repository {
             instance: uuid::Uuid::new_v4().simple().to_string(),
             watch_mgr: Arc::new(crate::watch::WatchManager::new()),
             context: None,
+            guard: None,
             namespace: Namespace::default_ns(),
             active_session_namespace: std::sync::RwLock::new(None),
             active_epoch: std::sync::RwLock::new(None),
@@ -716,6 +734,7 @@ impl Repository {
             instance: uuid::Uuid::new_v4().simple().to_string(),
             watch_mgr: Arc::new(crate::watch::WatchManager::new()),
             context: self.context.clone(),
+            guard: self.guard.clone(),
             namespace: ns,
             active_epoch: std::sync::RwLock::new(epoch),
             active_session: std::sync::RwLock::new(session),
@@ -785,7 +804,9 @@ impl Repository {
             epoch_seal_strict: self.epoch_seal_strict,
             branch_refs_only: self.branch_refs_only,
             context: Some(Arc::new(context)),
+            guard: Some(guard.clone()),
         };
+        view.build_namespace_index();
         Ok(ScopedRepo::new(Arc::new(view), guard))
     }
 
@@ -817,7 +838,8 @@ impl Repository {
     /// resolve over every commit in the store, whichever namespace made it.
     /// A repository that serves one namespace to a caller who mustn't see
     /// the others (an API key bound to a namespace) is limited this way.
-    /// Forks keep the limit.
+    /// Forks keep the limit. A [`ScopedRepo`] needs none of this: it
+    /// resolves ids only to its namespace's commits (DESIGN.md Plan F t-005).
     pub fn with_branch_refs_only(mut self) -> Self {
         self.branch_refs_only = true;
         self
@@ -878,6 +900,7 @@ impl Repository {
 
         self.storage.put_commit(&commit)?;
         if self.storage.create_ref(&ns, "main", commit.id)? {
+            self.index_ref_move(&ns, "main", &commit.id);
             return Ok(commit.id);
         }
         // Another initializer got there first; theirs is `main`.
@@ -1248,6 +1271,7 @@ impl Repository {
         if !self.storage.create_ref(&ns, name, commit_id)? {
             return Err(RepoError::BranchAlreadyExists(name.to_string()));
         }
+        self.index_ref_move(&ns, name, &commit_id);
         Ok(commit_id)
     }
 
@@ -4015,6 +4039,7 @@ impl Repository {
             .map(|c| c.state_root);
         self.storage.set_ref(&ns, ref_name, new_target)?;
         self.update_leaf_index(&ns, ref_name, old_root.as_ref(), &new_target);
+        self.index_ref_move(&ns, ref_name, &new_target);
         Ok(())
     }
 
@@ -4047,6 +4072,7 @@ impl Repository {
             return Ok(false);
         }
         self.update_leaf_index(&ns, ref_name, old_root.as_ref(), &new_target);
+        self.index_ref_move(&ns, ref_name, &new_target);
         self.commit_landed(&ns, ref_name, &new_target);
         Ok(true)
     }
@@ -4075,6 +4101,7 @@ impl Repository {
             return Ok(false);
         }
         self.update_leaf_index(ns, ref_name, old_root.as_ref(), &new_target);
+        self.index_ref_move(ns, ref_name, &new_target);
         self.commit_landed(ns, ref_name, &new_target);
         Ok(true)
     }
@@ -4189,7 +4216,15 @@ impl Repository {
     ///
     /// (Tags are reserved for step 2 in the spec but not yet stored, so they
     /// are skipped here.)
+    ///
+    /// A scoped view (DESIGN.md Plan F t-005) refuses the control refs, which
+    /// hold every namespace's records, and resolves a commit id or prefix
+    /// only to a commit its namespace reaches, unless the authorizer lets the
+    /// caller read across namespaces (see `resolve_commit_ref_scoped`).
     fn resolve_ref(&self, ref_name: &str) -> Result<ObjectId, RepoError> {
+        if self.context.is_some() && crate::control_repo::is_reserved_ref(ref_name) {
+            return Err(RepoError::ReservedRef(ref_name.to_string()));
+        }
         let ns = self.active_namespace()?;
         // 1. Exact branch name — always wins, even if it looks like hex.
         if let Some(id) = self.storage.get_ref(&ns, ref_name)? {
@@ -4210,6 +4245,9 @@ impl Repository {
 
     /// Resolve a value that is not a branch name as a commit id or id prefix.
     fn resolve_commit_ref(&self, ref_name: &str) -> Result<ObjectId, RepoError> {
+        if self.context.is_some() {
+            return self.resolve_commit_ref_scoped(ref_name);
+        }
         // Full 64-char hash (with or without sg_): direct existence check.
         if let Some(id) = ObjectId::from_hex(ref_name) {
             if self.storage.has_commit(&id)? {
@@ -4227,21 +4265,287 @@ impl Repository {
 
         // Unique prefix over ALL commits (including orphaned/unreferenced ones,
         // which is the whole point of resolving historical ids).
+        unique_prefix_match(ref_name, self.store_prefix_matches(&prefix)?)
+    }
+
+    /// Every commit in the store whose hex starts with `prefix`, sorted.
+    fn store_prefix_matches(&self, prefix: &str) -> Result<Vec<ObjectId>, RepoError> {
         let mut matches: Vec<ObjectId> = self
             .storage
             .all_commit_ids()?
             .into_iter()
-            .filter(|id| id.to_hex().starts_with(&prefix))
+            .filter(|id| id.to_hex().starts_with(prefix))
             .collect();
         matches.sort();
         matches.dedup();
-        match matches.len() {
-            0 => Err(RepoError::CommitNotFound(ref_name.to_string())),
-            1 => Ok(matches[0]),
-            n => Err(RepoError::AmbiguousCommitPrefix {
-                prefix: ref_name.to_string(),
-                count: n,
-            }),
+        Ok(matches)
+    }
+
+    // -----------------------------------------------------------------------
+    // Namespace read isolation (DESIGN.md Plan F t-005)
+    // -----------------------------------------------------------------------
+
+    /// [`Self::resolve_commit_ref`] for a scoped view. A commit its namespace
+    /// reaches resolves, and a prefix counts only those. Failing that, a
+    /// commit elsewhere in the store resolves only if the authorizer allows
+    /// [`crate::Action::ReadAcross`]; refused, it reads as not found.
+    fn resolve_commit_ref_scoped(&self, ref_name: &str) -> Result<ObjectId, RepoError> {
+        let ns = self.active_namespace()?;
+        let not_found = || RepoError::CommitNotFound(ref_name.to_string());
+        if let Some(id) = ObjectId::from_hex(ref_name) {
+            if !self.storage.has_commit(&id)? {
+                return Err(not_found());
+            }
+            if self.namespace_reaches(&ns, &id)? || self.read_across(ref_name)? {
+                return Ok(id);
+            }
+            return Err(not_found());
+        }
+        let Some(prefix) = ObjectId::normalize_hex_prefix(ref_name) else {
+            return Err(RepoError::BranchNotFound(ref_name.to_string()));
+        };
+        let ours = self.namespace_prefix_matches(&ns, &prefix)?;
+        if !ours.is_empty() {
+            return unique_prefix_match(ref_name, ours);
+        }
+        let theirs = self.store_prefix_matches(&prefix)?;
+        if theirs.is_empty() || !self.read_across(ref_name)? {
+            return Err(not_found());
+        }
+        unique_prefix_match(ref_name, theirs)
+    }
+
+    /// Whether a scoped view's caller may read commit `id`: the store holds
+    /// it, and the view's namespace reaches it or the authorizer allows
+    /// [`crate::Action::ReadAcross`]. Always `true` for a held commit on a
+    /// plain repository.
+    pub(crate) fn caller_reads_commit(&self, id: &ObjectId) -> Result<bool, RepoError> {
+        if !self.storage.has_commit(id)? {
+            return Ok(false);
+        }
+        if self.context.is_none() {
+            return Ok(true);
+        }
+        let ns = self.active_namespace()?;
+        Ok(self.namespace_reaches(&ns, id)? || self.read_across(&id.to_string())?)
+    }
+
+    /// Ask the view's authorizer whether its caller may read `named`, a
+    /// commit outside its namespace. A refusal is recorded and reads as
+    /// `false`; an audit that can't record the question fails the read.
+    fn read_across(&self, named: &str) -> Result<bool, RepoError> {
+        let (Some(ctx), Some(guard)) = (self.context.as_deref(), self.guard.as_ref()) else {
+            return Ok(false);
+        };
+        let target = crate::authz::Target::new(self.active_namespace()?).with_id(named);
+        match guard.permit(
+            ctx,
+            "read_across",
+            crate::authz::Action::ReadAcross,
+            target,
+            crate::authz::Reach::Nothing,
+            None,
+        ) {
+            Ok(_) => Ok(true),
+            Err(RepoError::Denied { .. }) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether a ref of `ns` reaches, or once reached, commit `id`.
+    fn namespace_reaches(&self, ns: &Namespace, id: &ObjectId) -> Result<bool, RepoError> {
+        let store = self.storage.as_ref();
+        if !store.namespace_index_supported() {
+            return Ok(self.namespace_walk(ns, |found| found == id)?.is_some());
+        }
+        if store.namespace_index_missing(ns, &[*id])?.is_empty() {
+            return Ok(true);
+        }
+        self.catch_up_namespace(ns)?;
+        Ok(store.namespace_index_missing(ns, &[*id])?.is_empty())
+    }
+
+    /// The commits `ns` reaches whose hex starts with `prefix`, sorted.
+    fn namespace_prefix_matches(
+        &self,
+        ns: &Namespace,
+        prefix: &str,
+    ) -> Result<Vec<ObjectId>, RepoError> {
+        let store = self.storage.as_ref();
+        if !store.namespace_index_supported() {
+            let mut matches = Vec::new();
+            self.namespace_walk(ns, |id| {
+                if id.to_hex().starts_with(prefix) {
+                    matches.push(*id);
+                }
+                false
+            })?;
+            matches.sort();
+            return Ok(matches);
+        }
+        self.catch_up_namespace(ns)?;
+        let mut matches = store.namespace_index_prefix(ns, prefix, usize::MAX)?;
+        // A swept commit can leave its row behind. Past a handful, the
+        // prefix is ambiguous whichever of them are gone.
+        if matches.len() <= 16 {
+            let mut held = Vec::with_capacity(matches.len());
+            for id in matches {
+                if store.has_commit(&id)? {
+                    held.push(id);
+                }
+            }
+            matches = held;
+        }
+        Ok(matches)
+    }
+
+    /// The heads of `ns`'s refs, less the control refs': the commits its
+    /// set is walked from. None for a namespace that doesn't exist.
+    fn namespace_heads(&self, ns: &Namespace) -> Result<Vec<ObjectId>, RepoError> {
+        let refs = match self.storage.list_refs(ns, "") {
+            Ok(refs) => refs,
+            Err(StorageError::NamespaceNotFound(_)) => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut heads: Vec<ObjectId> = refs
+            .into_iter()
+            .filter(|(name, _)| !crate::control_repo::is_reserved_ref(name))
+            .map(|(_, id)| id)
+            .collect();
+        heads.sort();
+        heads.dedup();
+        Ok(heads)
+    }
+
+    /// Walk every commit `ns`'s refs reach, until `stop` says to, for a
+    /// backend without the index. Returns the commit it stopped at.
+    fn namespace_walk(
+        &self,
+        ns: &Namespace,
+        mut stop: impl FnMut(&ObjectId) -> bool,
+    ) -> Result<Option<ObjectId>, RepoError> {
+        let mut seen = std::collections::HashSet::new();
+        let mut stack = self.namespace_heads(ns)?;
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(commit) = self.storage.get_commit(&id)? else {
+                continue;
+            };
+            if stop(&id) {
+                return Ok(Some(id));
+            }
+            stack.extend(commit.parents.iter().filter(|p| !seen.contains(*p)));
+        }
+        Ok(None)
+    }
+
+    /// Build this view's namespace's set if it isn't built, so the write
+    /// path keeps it from now on: the first handle in a namespace pays for
+    /// one walk of its history. Best effort: a read that needs the set
+    /// builds it if this couldn't.
+    fn build_namespace_index(&self) {
+        let store = self.storage.as_ref();
+        if !store.namespace_index_supported() {
+            return;
+        }
+        let built = self.active_namespace().and_then(|ns| {
+            if store.namespace_index_is_built(&ns)? {
+                return Ok(());
+            }
+            self.catch_up_namespace(&ns)
+        });
+        if let Err(e) = built {
+            tracing::warn!(
+                error.type = e.code(),
+                "couldn't build the namespace index for a handle: {e}"
+            );
+        }
+    }
+
+    /// Bring `ns`'s set up to date with its refs, building it if it isn't
+    /// built. Refs moved by another build, or by a path that doesn't keep
+    /// the set (sync, a raw `set_ref`), are taken in here.
+    fn catch_up_namespace(&self, ns: &Namespace) -> Result<(), RepoError> {
+        let store = self.storage.as_ref();
+        let built = store.namespace_index_is_built(ns)?;
+        let new = self.namespace_new_commits(ns, self.namespace_heads(ns)?, built)?;
+        if !new.is_empty() || !built {
+            store.namespace_index_add(ns, &new, true)?;
+        }
+        Ok(())
+    }
+
+    /// The commits reachable from `heads` that `ns`'s set lacks, with every
+    /// ancestor of them it lacks, so adding them keeps the set closed under
+    /// parents. The walk stops at a commit already in the set, and at one the
+    /// store doesn't hold (pruned, or past a shallow fetch). With `check` off
+    /// (the set isn't built, so it holds nothing to stop at), it doesn't ask.
+    fn namespace_new_commits(
+        &self,
+        ns: &Namespace,
+        heads: Vec<ObjectId>,
+        check: bool,
+    ) -> Result<Vec<ObjectId>, RepoError> {
+        let store = self.storage.as_ref();
+        let lacking = |ids: Vec<ObjectId>| -> Result<Vec<ObjectId>, RepoError> {
+            if check && !ids.is_empty() {
+                Ok(store.namespace_index_missing(ns, &ids)?)
+            } else {
+                Ok(ids)
+            }
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut found = Vec::new();
+        let mut frontier = lacking(heads)?;
+        while !frontier.is_empty() {
+            let mut parents = Vec::new();
+            for id in frontier {
+                if !seen.insert(id) {
+                    continue;
+                }
+                let Some(commit) = store.get_commit(&id)? else {
+                    continue;
+                };
+                found.push(id);
+                parents.extend(commit.parents.iter().filter(|p| !seen.contains(*p)));
+            }
+            parents.sort();
+            parents.dedup();
+            frontier = lacking(parents)?;
+        }
+        Ok(found)
+    }
+
+    /// Add what `ref_name` now reaches to `ns`'s set, as the ref moves, so
+    /// a commit stays readable to the namespace after a ref stops reaching
+    /// it. Only for a built set, so a write never pays for building one.
+    /// Best effort: what fails here, the next scoped read's catch-up takes
+    /// in, as long as a ref still reaches it.
+    fn index_ref_move(&self, ns: &Namespace, ref_name: &str, new_target: &ObjectId) {
+        let store = self.storage.as_ref();
+        if !store.namespace_index_supported() || crate::control_repo::is_reserved_ref(ref_name) {
+            return;
+        }
+        let added = store
+            .namespace_index_is_built(ns)
+            .map_err(RepoError::from)
+            .and_then(|built| {
+                if !built {
+                    return Ok(());
+                }
+                let new = self.namespace_new_commits(ns, vec![*new_target], true)?;
+                if !new.is_empty() {
+                    store.namespace_index_add(ns, &new, false)?;
+                }
+                Ok(())
+            });
+        if let Err(e) = added {
+            tracing::warn!(
+                error.type = e.code(),
+                "couldn't add a ref's new commits to the namespace index: {e}"
+            );
         }
     }
 

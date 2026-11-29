@@ -720,6 +720,78 @@ fn refs_and_namespaces(f: &Fixture) {
     ));
 }
 
+/// The namespace commit index (Plan F t-005): sets per namespace, marked
+/// built, found by id and by prefix, and dropped with their namespace.
+fn namespace_commit_index(f: &Fixture) {
+    let s = f.store();
+    assert!(
+        s.namespace_index_supported(),
+        "every built-in backend keeps it"
+    );
+    let a = Namespace::new("index-a").unwrap();
+    let b = Namespace::new("index-b").unwrap();
+    s.create_namespace(&a).unwrap();
+    s.create_namespace(&b).unwrap();
+    let ids: Vec<ObjectId> = (0..40)
+        .map(|i| ObjectId::hash(format!("commit-{i}").as_bytes()))
+        .collect();
+    let (ours, theirs) = ids.split_at(30);
+
+    assert!(!s.namespace_index_is_built(&a).unwrap());
+    assert_eq!(s.namespace_index_missing(&a, &ids).unwrap(), ids);
+    s.namespace_index_add(&a, ours, false).unwrap();
+    assert!(!s.namespace_index_is_built(&a).unwrap(), "added, not built");
+    s.namespace_index_add(&a, &ours[..5], true).unwrap();
+    assert!(s.namespace_index_is_built(&a).unwrap());
+    assert!(!s.namespace_index_is_built(&b).unwrap(), "one namespace's");
+    s.namespace_index_add(&b, theirs, true).unwrap();
+
+    assert_eq!(s.namespace_index_missing(&a, &ids).unwrap(), theirs);
+    assert_eq!(s.namespace_index_missing(&b, &ids).unwrap(), ours);
+    assert!(s.namespace_index_missing(&a, &[]).unwrap().is_empty());
+
+    // By prefix: the full id, a short prefix, an odd-length one, and the
+    // empty prefix, which is every id in the set, in id order.
+    let probe = ours[7];
+    let hex = probe.to_hex();
+    for len in [64, 12, 7] {
+        let found = s
+            .namespace_index_prefix(&a, &hex[..len], usize::MAX)
+            .unwrap();
+        assert!(found.contains(&probe), "prefix of {len}: {found:?}");
+        assert!(found.iter().all(|id| id.to_hex().starts_with(&hex[..len])));
+    }
+    assert!(
+        s.namespace_index_prefix(&b, &hex, usize::MAX)
+            .unwrap()
+            .is_empty(),
+        "another namespace's set doesn't have it"
+    );
+    let mut sorted = ours.to_vec();
+    sorted.sort();
+    assert_eq!(
+        s.namespace_index_prefix(&a, "", usize::MAX).unwrap(),
+        sorted
+    );
+    assert_eq!(s.namespace_index_prefix(&a, "", 3).unwrap(), sorted[..3]);
+    assert!(
+        s.namespace_index_prefix(&a, "XYZ", usize::MAX)
+            .unwrap()
+            .is_empty(),
+        "not a hex prefix"
+    );
+
+    // A namespace made again under the same name starts with nothing.
+    assert!(s.delete_namespace(&a).unwrap());
+    s.create_namespace(&a).unwrap();
+    assert!(!s.namespace_index_is_built(&a).unwrap());
+    assert_eq!(s.namespace_index_missing(&a, ours).unwrap(), ours);
+    assert_eq!(
+        s.namespace_index_missing(&b, theirs).unwrap(),
+        Vec::<ObjectId>::new()
+    );
+}
+
 fn create_ref_exactly_once(f: &Fixture) {
     const RACERS: usize = 8;
     let ns = Namespace::default_ns();
@@ -1775,6 +1847,11 @@ fn commits_dag_scale() {
 #[test]
 fn refs() {
     run("refs_and_namespaces", refs_and_namespaces);
+}
+
+#[test]
+fn refs_namespace_index() {
+    run("namespace_commit_index", namespace_commit_index);
 }
 
 #[test]

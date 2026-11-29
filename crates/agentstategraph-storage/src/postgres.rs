@@ -325,6 +325,10 @@ mod tls {
 /// 6: `asg_schema.compatible_from` (Plan F t-009).
 /// 7: `objects.exact` and `commits.exact`, which hold a row's JSON exactly
 /// when it has a U+0000 that JSONB can't (see [`row_json`]).
+/// 8: `namespace_commits` and `namespace_commits_built`, the commits each
+/// namespace reaches (Plan F t-005). An expand: a build that doesn't know
+/// them leaves the sets behind its ref moves, and a scoped read catches them
+/// up.
 ///
 /// Several builds can share one database during a rolling deploy, so
 /// migrations expand, then contract. An expand migration only adds (a table,
@@ -333,7 +337,7 @@ mod tls {
 /// migration removes or changes what an older build uses, and ships only once
 /// no build that needs it is still running; it raises
 /// [`SCHEMA_COMPATIBLE_FROM`] to its own version.
-const SCHEMA_VERSION: i32 = 7;
+const SCHEMA_VERSION: i32 = 8;
 
 /// The oldest schema version a build must understand to use a database this
 /// build has set up, stamped as `asg_schema.compatible_from`. A build refuses
@@ -624,6 +628,21 @@ const SCHEMA_DDL: &str = "
                 -- hold (version 7). NULL otherwise. See row_json.
                 ALTER TABLE objects ADD COLUMN IF NOT EXISTS exact BYTEA;
                 ALTER TABLE commits ADD COLUMN IF NOT EXISTS exact BYTEA;
+
+                -- Which commits each namespace's refs have reached, and which
+                -- namespaces' sets are built (version 8, Plan F t-005). See
+                -- RefStore::namespace_index_supported.
+                CREATE TABLE IF NOT EXISTS namespace_commits (
+                    tenant_id TEXT NOT NULL,
+                    namespace TEXT NOT NULL,
+                    commit_id BYTEA NOT NULL,
+                    PRIMARY KEY (tenant_id, namespace, commit_id)
+                );
+                CREATE TABLE IF NOT EXISTS namespace_commits_built (
+                    tenant_id TEXT NOT NULL,
+                    namespace TEXT NOT NULL,
+                    PRIMARY KEY (tenant_id, namespace)
+                );
 ";
 
 /// The session setting that names the tenant a connection works for. Every
@@ -659,6 +678,8 @@ pub const TENANT_TABLES: &[&str] = &[
     "asg_history_cursor",
     "asg_history_commit_rollup",
     "asg_history_milestone",
+    "namespace_commits",
+    "namespace_commits_built",
 ];
 
 /// Add the tenant policy ([`TENANT_POLICY`]) to `table` in the current schema,
@@ -3332,12 +3353,14 @@ impl RefStore for PostgresStorage {
                 .transaction()
                 .await
                 .map_err(|e| StorageError::Backend(format!("begin delete namespace: {e}")))?;
-            tx.execute(
-                "DELETE FROM refs WHERE tenant_id = $1 AND namespace = $2",
-                &[&tid, &ns],
-            )
-            .await
-            .map_err(|e| StorageError::Backend(format!("delete namespace refs: {e}")))?;
+            for table in ["refs", "namespace_commits", "namespace_commits_built"] {
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE tenant_id = $1 AND namespace = $2"),
+                    &[&tid, &ns],
+                )
+                .await
+                .map_err(|e| StorageError::Backend(format!("delete namespace {table}: {e}")))?;
+            }
             let rows = tx
                 .execute(
                     "DELETE FROM namespaces WHERE tenant_id = $1 AND name = $2",
@@ -3350,6 +3373,135 @@ impl RefStore for PostgresStorage {
                 .map_err(|e| StorageError::Backend(format!("commit delete namespace: {e}")))?;
             Ok(rows > 0)
         })
+    }
+
+    fn namespace_index_supported(&self) -> bool {
+        true
+    }
+
+    fn namespace_index_is_built(&self, namespace: &Namespace) -> Result<bool, StorageError> {
+        let ns = namespace.as_str();
+        self.block_on(async {
+            let client = self.client().await?;
+            let row = client
+                .query_one(
+                    "SELECT EXISTS(SELECT 1 FROM namespace_commits_built
+                                   WHERE tenant_id = $1 AND namespace = $2)",
+                    &[&self.tenant_id, &ns],
+                )
+                .await
+                .map_err(|e| StorageError::Backend(format!("namespace index built: {e}")))?;
+            Ok(row.get::<_, bool>(0))
+        })
+    }
+
+    fn namespace_index_missing(
+        &self,
+        namespace: &Namespace,
+        ids: &[ObjectId],
+    ) -> Result<Vec<ObjectId>, StorageError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ns = namespace.as_str();
+        let wanted: Vec<&[u8]> = ids.iter().map(|id| id.as_bytes().as_slice()).collect();
+        let present: std::collections::HashSet<Vec<u8>> = self.block_on(async {
+            let client = self.client().await?;
+            let rows = client
+                .query(
+                    "SELECT commit_id FROM namespace_commits
+                     WHERE tenant_id = $1 AND namespace = $2 AND commit_id = ANY($3::BYTEA[])",
+                    &[&self.tenant_id, &ns, &wanted],
+                )
+                .await
+                .map_err(|e| StorageError::Backend(format!("namespace index: {e}")))?;
+            Ok::<_, StorageError>(rows.iter().map(|r| r.get::<_, Vec<u8>>(0)).collect())
+        })?;
+        Ok(ids
+            .iter()
+            .filter(|id| !present.contains(id.as_bytes().as_slice()))
+            .copied()
+            .collect())
+    }
+
+    fn namespace_index_add(
+        &self,
+        namespace: &Namespace,
+        ids: &[ObjectId],
+        built: bool,
+    ) -> Result<(), StorageError> {
+        let ns = namespace.as_str();
+        let rows: Vec<&[u8]> = ids.iter().map(|id| id.as_bytes().as_slice()).collect();
+        self.block_on(async {
+            let mut client = self.client().await?;
+            let tx = client
+                .transaction()
+                .await
+                .map_err(|e| StorageError::Backend(format!("begin namespace index: {e}")))?;
+            // A batch at a time keeps each statement's array to a size the
+            // server takes in one message.
+            for chunk in rows.chunks(10_000) {
+                tx.execute(
+                    "INSERT INTO namespace_commits (tenant_id, namespace, commit_id)
+                     SELECT $1, $2, id FROM unnest($3::BYTEA[]) AS c(id)
+                     ON CONFLICT DO NOTHING",
+                    &[&self.tenant_id, &ns, &chunk],
+                )
+                .await
+                .map_err(|e| StorageError::Backend(format!("namespace index add: {e}")))?;
+            }
+            if built {
+                tx.execute(
+                    "INSERT INTO namespace_commits_built (tenant_id, namespace)
+                     VALUES ($1, $2) ON CONFLICT DO NOTHING",
+                    &[&self.tenant_id, &ns],
+                )
+                .await
+                .map_err(|e| StorageError::Backend(format!("namespace index built: {e}")))?;
+            }
+            tx.commit()
+                .await
+                .map_err(|e| StorageError::Backend(format!("commit namespace index: {e}")))
+        })
+    }
+
+    fn namespace_index_prefix(
+        &self,
+        namespace: &Namespace,
+        hex_prefix: &str,
+        limit: usize,
+    ) -> Result<Vec<ObjectId>, StorageError> {
+        let Some((low, high)) = crate::traits::hex_prefix_range(hex_prefix) else {
+            return Ok(Vec::new());
+        };
+        let ns = namespace.as_str();
+        let rows = self.block_on(async {
+            let client = self.client().await?;
+            client
+                .query(
+                    "SELECT commit_id FROM namespace_commits
+                     WHERE tenant_id = $1 AND namespace = $2
+                       AND commit_id BETWEEN $3 AND $4
+                     ORDER BY commit_id LIMIT $5",
+                    &[
+                        &self.tenant_id,
+                        &ns,
+                        &low.as_slice(),
+                        &high.as_slice(),
+                        &sql_count(limit),
+                    ],
+                )
+                .await
+                .map_err(|e| StorageError::Backend(format!("namespace index prefix: {e}")))
+        })?;
+        rows.iter()
+            .map(|row| {
+                let bytes: [u8; 32] = row.get::<_, Vec<u8>>(0).try_into().map_err(|_| {
+                    StorageError::Backend("namespace index: a commit id isn't 32 bytes".into())
+                })?;
+                Ok(ObjectId::from_bytes(bytes))
+            })
+            .collect()
     }
 }
 

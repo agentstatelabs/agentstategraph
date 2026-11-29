@@ -32,11 +32,13 @@ use crate::traits::{
 /// changed in a way it can't use. Bump it with each schema change.
 ///
 /// 1: the first stamped schema.
+/// 2: `namespace_commits` and `namespace_commits_built`, the commits each
+/// namespace reaches (Plan F t-005).
 ///
 /// Migrations expand, then contract, as on Postgres: one that only adds
 /// leaves [`SCHEMA_COMPATIBLE_FROM`] alone, and one that removes or changes
 /// what an older build uses raises it to its own version.
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 
 /// The oldest schema version a build must understand to use a file this build
 /// has set up. A build refuses a file stamped above its own
@@ -297,6 +299,17 @@ impl SqliteStorage {
                 key        TEXT PRIMARY KEY,
                 root       BLOB NOT NULL,
                 updated_at INTEGER NOT NULL
+            );
+            -- Which commits each namespace's refs have reached (version 2,
+            -- Plan F t-005), and which namespaces' sets are built. See
+            -- RefStore::namespace_index_supported.
+            CREATE TABLE IF NOT EXISTS namespace_commits (
+                namespace TEXT NOT NULL,
+                commit_id BLOB NOT NULL,
+                PRIMARY KEY (namespace, commit_id)
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS namespace_commits_built (
+                namespace TEXT PRIMARY KEY
             );
             CREATE INDEX IF NOT EXISTS idx_epochs_status ON epochs(status);
             CREATE INDEX IF NOT EXISTS idx_sessions_agent ON sessions(agent_id);
@@ -2106,18 +2119,139 @@ impl RefStore for SqliteStorage {
             ));
         }
         let conn = self.lock_conn()?;
-        conn.execute(
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| StorageError::Backend(format!("begin delete namespace: {e}")))?;
+        for table in [
             "DELETE FROM refs WHERE namespace = ?1",
-            [namespace.as_str()],
-        )
-        .map_err(|e| StorageError::Backend(e.to_string()))?;
-        let rows = conn
+            "DELETE FROM namespace_commits WHERE namespace = ?1",
+            "DELETE FROM namespace_commits_built WHERE namespace = ?1",
+        ] {
+            tx.execute(table, [namespace.as_str()])
+                .map_err(|e| StorageError::Backend(e.to_string()))?;
+        }
+        let rows = tx
             .execute(
                 "DELETE FROM namespaces WHERE name = ?1",
                 [namespace.as_str()],
             )
             .map_err(|e| StorageError::Backend(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| StorageError::Backend(format!("commit delete namespace: {e}")))?;
         Ok(rows > 0)
+    }
+
+    fn namespace_index_supported(&self) -> bool {
+        true
+    }
+
+    fn namespace_index_is_built(&self, namespace: &Namespace) -> Result<bool, StorageError> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM namespace_commits_built WHERE namespace = ?1)",
+            [namespace.as_str()],
+            |row| row.get(0),
+        )
+        .map_err(|e| StorageError::Backend(format!("namespace index built: {e}")))
+    }
+
+    fn namespace_index_missing(
+        &self,
+        namespace: &Namespace,
+        ids: &[ObjectId],
+    ) -> Result<Vec<ObjectId>, StorageError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM namespace_commits
+                               WHERE namespace = ?1 AND commit_id = ?2)",
+            )
+            .map_err(|e| StorageError::Backend(format!("prepare: {e}")))?;
+        let mut missing = Vec::new();
+        for id in ids {
+            let present: bool = stmt
+                .query_row(
+                    params![namespace.as_str(), id.as_bytes().as_slice()],
+                    |row| row.get(0),
+                )
+                .map_err(|e| StorageError::Backend(format!("namespace index: {e}")))?;
+            if !present {
+                missing.push(*id);
+            }
+        }
+        Ok(missing)
+    }
+
+    fn namespace_index_add(
+        &self,
+        namespace: &Namespace,
+        ids: &[ObjectId],
+        built: bool,
+    ) -> Result<(), StorageError> {
+        let conn = self.lock_conn()?;
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| StorageError::Backend(format!("begin namespace index: {e}")))?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO namespace_commits (namespace, commit_id)
+                     VALUES (?1, ?2)",
+                )
+                .map_err(|e| StorageError::Backend(format!("prepare: {e}")))?;
+            for id in ids {
+                stmt.execute(params![namespace.as_str(), id.as_bytes().as_slice()])
+                    .map_err(|e| StorageError::Backend(format!("namespace index add: {e}")))?;
+            }
+        }
+        if built {
+            tx.execute(
+                "INSERT OR IGNORE INTO namespace_commits_built (namespace) VALUES (?1)",
+                [namespace.as_str()],
+            )
+            .map_err(|e| StorageError::Backend(format!("namespace index built: {e}")))?;
+        }
+        tx.commit()
+            .map_err(|e| StorageError::Backend(format!("commit namespace index: {e}")))
+    }
+
+    fn namespace_index_prefix(
+        &self,
+        namespace: &Namespace,
+        hex_prefix: &str,
+        limit: usize,
+    ) -> Result<Vec<ObjectId>, StorageError> {
+        let Some((low, high)) = crate::traits::hex_prefix_range(hex_prefix) else {
+            return Ok(Vec::new());
+        };
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT commit_id FROM namespace_commits
+                 WHERE namespace = ?1 AND commit_id BETWEEN ?2 AND ?3
+                 ORDER BY commit_id LIMIT ?4",
+            )
+            .map_err(|e| StorageError::Backend(format!("prepare: {e}")))?;
+        let rows = stmt
+            .query_map(
+                params![
+                    namespace.as_str(),
+                    low.as_slice(),
+                    high.as_slice(),
+                    i64::try_from(limit).unwrap_or(i64::MAX)
+                ],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .map_err(|e| StorageError::Backend(format!("namespace index prefix: {e}")))?;
+        let mut ids = Vec::new();
+        for row in rows {
+            let bytes = row.map_err(|e| StorageError::Backend(e.to_string()))?;
+            let bytes: [u8; 32] = bytes.try_into().map_err(|_| {
+                StorageError::Backend("namespace index: a commit id isn't 32 bytes".into())
+            })?;
+            ids.push(ObjectId::from_bytes(bytes));
+        }
+        Ok(ids)
     }
 }
 

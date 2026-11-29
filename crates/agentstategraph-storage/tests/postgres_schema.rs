@@ -14,7 +14,7 @@ use agentstategraph_core::{
     Authority, Commit, CommitBuilder, Epoch, Intent, IntentCategory, Object, ObjectId,
 };
 use agentstategraph_storage::{
-    CommitStore, CommitTrace, EpochStore, ObjectStore, PostgresStorage, StorageError,
+    CommitStore, CommitTrace, EpochStore, ObjectStore, PostgresStorage, RefStore, StorageError,
 };
 use chrono::Utc;
 
@@ -81,8 +81,8 @@ fn an_older_database_is_upgraded_once_and_then_left_alone() {
     // A current database with a merge in its history, rewound to look like
     // one from before the version stamp (version 1), epoch seal digests, the
     // version 2 history and search tables, the version 3 GC columns, the
-    // version 4 commit traces, the version 5 tenant policies, and the version
-    // 7 exact columns.
+    // version 4 commit traces, the version 5 tenant policies, the version 7
+    // exact columns, and the version 8 namespace commit index.
     let old = PostgresStorage::connect_tenant_blocking(&db, "t", 2).unwrap();
     let commit = |tag: &str, parents: &[ObjectId]| -> Commit {
         let root = old.put_object(&Object::string(tag)).unwrap();
@@ -109,7 +109,8 @@ fn an_older_database_is_upgraded_once_and_then_left_alone() {
          DROP INDEX idx_commits_data_id;
          ALTER TABLE commits DROP COLUMN xid;
          DROP TABLE asg_history_cursor, asg_history_commit_rollup, asg_history_milestone,
-                    leaf_rows, leaf_index_refs, gc_pending_roots, commit_traces;
+                    leaf_rows, leaf_index_refs, gc_pending_roots, commit_traces,
+                    namespace_commits, namespace_commits_built;
          ALTER TABLE objects DROP COLUMN written_at, DROP COLUMN exact;
          ALTER TABLE commits DROP COLUMN exact;
          DO $$ DECLARE t text; BEGIN
@@ -132,7 +133,7 @@ fn an_older_database_is_upgraded_once_and_then_left_alone() {
             &db,
             "SELECT version::BIGINT FROM asg_schema WHERE component = 'postgres'"
         ),
-        7,
+        8,
         "the upgrade stamps the schema version"
     );
     assert_eq!(
@@ -141,7 +142,7 @@ fn an_older_database_is_upgraded_once_and_then_left_alone() {
             "SELECT compatible_from::BIGINT FROM asg_schema WHERE component = 'postgres'"
         ),
         7,
-        "and the oldest version a build must understand"
+        "and the oldest version a build must understand: version 8 only adds"
     );
     // Rows from before the exact column read as before, and new ones can
     // hold U+0000.
@@ -189,6 +190,16 @@ fn an_older_database_is_upgraded_once_and_then_left_alone() {
     assert_eq!(storage.history_undistilled_commit_count().unwrap(), 4);
     assert_eq!(storage.history_extract_batch(10).unwrap(), 4);
     assert_eq!(storage.history_undistilled_commit_count().unwrap(), 0);
+    let ns = agentstategraph_core::Namespace::default_ns();
+    storage.namespace_index_add(&ns, &[merge.id], true).unwrap();
+    assert!(
+        storage.namespace_index_is_built(&ns).unwrap()
+            && storage
+                .namespace_index_missing(&ns, &[merge.id])
+                .unwrap()
+                .is_empty(),
+        "the namespace commit index is back"
+    );
     storage
         .leaf_index_build("default", "main", &[("/a".into(), "found".into())])
         .unwrap();

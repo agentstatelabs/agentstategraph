@@ -776,7 +776,94 @@ pub trait RefStore: Send + Sync {
     /// Delete a namespace and all its refs. Returns `true` if the namespace
     /// existed and was deleted, `false` if it was not found. The "default"
     /// namespace cannot be deleted and returns `InvalidOperation`.
+    ///
+    /// A backend that keeps the namespace commit index drops the namespace's
+    /// set with it, so a namespace made again under the same name reaches
+    /// none of the old one's commits.
     fn delete_namespace(&self, namespace: &Namespace) -> Result<bool, StorageError>;
+
+    // ---- Which commits each namespace reaches (Plan F t-005) ----
+    //
+    // Refs live in a namespace, but commits don't, so a commit id or prefix
+    // could name any commit in the store. A scoped call resolves only the
+    // commits its namespace's refs reach. A walk to check would cost a
+    // whole history on every miss (0.4 s at 100k commits on SQLite, minutes
+    // on Postgres), so this index keeps each namespace's set instead: every
+    // commit one of its refs has reached, added as refs move. A commit a
+    // ref no longer reaches (a deleted branch, a rewind) still resolves for
+    // the namespace that made it.
+    //
+    // The set is closed under parents: a commit is added only with every
+    // ancestor of it that the store holds, all in one call. So a walk that
+    // adds a ref's new commits can stop at the first one already in the set.
+    // A backend that doesn't keep the index says so, and the repository
+    // walks instead.
+
+    /// Whether this backend keeps the namespace commit index.
+    fn namespace_index_supported(&self) -> bool {
+        false
+    }
+
+    /// Whether `namespace`'s set has been built: a walk from every one of its
+    /// refs has been added. Until then the write path leaves the set alone,
+    /// and the first scoped read in the namespace builds it.
+    fn namespace_index_is_built(&self, _namespace: &Namespace) -> Result<bool, StorageError> {
+        Ok(false)
+    }
+
+    /// The ids in `ids` that aren't in `namespace`'s set.
+    fn namespace_index_missing(
+        &self,
+        _namespace: &Namespace,
+        ids: &[ObjectId],
+    ) -> Result<Vec<ObjectId>, StorageError> {
+        Ok(ids.to_vec())
+    }
+
+    /// Add `ids` to `namespace`'s set, and mark the set built when `built`,
+    /// in one transaction. `ids` must hold every ancestor of each that the
+    /// set lacks. Ids already in the set are left alone.
+    fn namespace_index_add(
+        &self,
+        _namespace: &Namespace,
+        _ids: &[ObjectId],
+        _built: bool,
+    ) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    /// The ids in `namespace`'s set whose hex starts with `hex_prefix`
+    /// (lower-case hex, no `sg_`), in id order, at most `limit`.
+    fn namespace_index_prefix(
+        &self,
+        _namespace: &Namespace,
+        _hex_prefix: &str,
+        _limit: usize,
+    ) -> Result<Vec<ObjectId>, StorageError> {
+        Ok(Vec::new())
+    }
+}
+
+/// The range of 32-byte ids whose hex starts with `hex_prefix`: the lowest
+/// and the highest, for a backend that keeps ids as bytes to scan. `None` for
+/// a prefix that isn't lower-case hex or is longer than an id.
+pub(crate) fn hex_prefix_range(hex_prefix: &str) -> Option<([u8; 32], [u8; 32])> {
+    if hex_prefix.len() > 64 || !hex_prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    if hex_prefix.bytes().any(|b| b.is_ascii_uppercase()) {
+        return None;
+    }
+    let pad = |fill: char| {
+        let mut hex = hex_prefix.to_string();
+        hex.extend(std::iter::repeat_n(fill, 64 - hex_prefix.len()));
+        let mut out = [0u8; 32];
+        for (i, byte) in out.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+        }
+        Some(out)
+    };
+    Some((pad('0')?, pad('f')?))
 }
 
 /// Durable storage of epochs and their association with commits.

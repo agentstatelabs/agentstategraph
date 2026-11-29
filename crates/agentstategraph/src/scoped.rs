@@ -32,8 +32,16 @@
 //! speculations. It is `Send` and `Sync`, and holds no borrow of the
 //! repository. Nothing it returns gives access to the repository itself.
 //!
-//! What it doesn't do yet: keep reads by commit id from reaching other
-//! namespaces (t-005), or sync.
+//! Reads stay in the namespace (t-005). A commit id or prefix resolves only
+//! to a commit the namespace's refs reach, or once reached (see
+//! [`agentstategraph_storage::RefStore::namespace_index_supported`]); one
+//! elsewhere in the store needs [`Action::ReadAcross`], and refused, reads as
+//! not found. The control refs (`_control…`), which hold every namespace's
+//! records, can't be named at all. Epochs and sessions are the namespace's
+//! own, and the history report covers only commits attributed to it.
+//!
+//! What it doesn't do yet: keep another namespace's taints and reminders out
+//! of their lists (they don't record a namespace), or sync.
 
 use std::sync::Arc;
 
@@ -871,26 +879,38 @@ impl ScopedRepo {
         })
     }
 
-    /// [`Repository::get_commit`]. [`Action::Read`] with the commit as the
-    /// target's id. A commit id still resolves in any namespace until Plan F
-    /// t-005.
+    /// [`Repository::get_commit`], for a commit this namespace's refs reach
+    /// or reached, else `None`. [`Action::Read`] with the commit as the
+    /// target's id; a commit of another namespace's needs
+    /// [`Action::ReadAcross`] too.
     pub fn get_commit(&self, id: &ObjectId) -> Result<Option<Commit>, RepoError> {
         self.read(
             "get_commit",
             self.here().with_id(id.to_string()),
             Reach::Nothing,
-            |_| self.view.get_commit(id),
+            |_| {
+                if !self.view.caller_reads_commit(id)? {
+                    return Ok(None);
+                }
+                self.view.get_commit(id)
+            },
         )
     }
 
-    /// [`Repository::commit_trace`]. [`Action::Read`] with the commit as
-    /// the target's id.
+    /// [`Repository::commit_trace`], for a commit [`Self::get_commit`]
+    /// returns, else `None`. [`Action::Read`] with the commit as the target's
+    /// id, and [`Action::ReadAcross`] as for [`Self::get_commit`].
     pub fn commit_trace(&self, commit_id: &ObjectId) -> Result<Option<CommitTrace>, RepoError> {
         self.read(
             "commit_trace",
             self.here().with_id(commit_id.to_string()),
             Reach::Nothing,
-            |_| self.view.commit_trace(commit_id),
+            |_| {
+                if !self.view.caller_reads_commit(commit_id)? {
+                    return Ok(None);
+                }
+                self.view.commit_trace(commit_id)
+            },
         )
     }
 
@@ -1025,8 +1045,8 @@ impl ScopedRepo {
         )
     }
 
-    /// [`Repository::seal_epoch_with_context`]. [`Action::Epoch`] with the
-    /// epoch as the target's id.
+    /// [`Repository::seal_epoch_with_context`], for an epoch of this
+    /// namespace. [`Action::Epoch`] with the epoch as the target's id.
     pub fn seal_epoch(&self, id: &str, summary: &str) -> Result<(), RepoError> {
         self.change(
             "seal_epoch",
@@ -1035,6 +1055,7 @@ impl ScopedRepo {
             Reach::Nothing,
             None,
             || {
+                self.epoch_here(id)?;
                 self.view
                     .seal_epoch_with_context(id, summary, self.context())
             },
@@ -1042,8 +1063,8 @@ impl ScopedRepo {
         )
     }
 
-    /// [`Repository::archive_epoch_with_context`]. [`Action::Epoch`] with
-    /// the epoch as the target's id.
+    /// [`Repository::archive_epoch_with_context`], for an epoch of this
+    /// namespace. [`Action::Epoch`] with the epoch as the target's id.
     pub fn archive_epoch(&self, id: &str) -> Result<(), RepoError> {
         self.change(
             "archive_epoch",
@@ -1051,7 +1072,10 @@ impl ScopedRepo {
             self.here().with_id(id),
             Reach::Nothing,
             None,
-            || self.view.archive_epoch_with_context(id, self.context()),
+            || {
+                self.epoch_here(id)?;
+                self.view.archive_epoch_with_context(id, self.context())
+            },
             |_| None,
         )
     }
@@ -1064,23 +1088,37 @@ impl ScopedRepo {
         })
     }
 
-    /// [`Repository::get_epoch`]. [`Action::Read`] with the epoch as the
-    /// target's id.
+    /// [`Repository::get_epoch`], for an epoch of this namespace. Another
+    /// namespace's reads as not found. [`Action::Read`] with the epoch as
+    /// the target's id.
     pub fn get_epoch(&self, id: &str) -> Result<Epoch, RepoError> {
         self.read("get_epoch", self.here().with_id(id), Reach::Nothing, |_| {
-            self.view.get_epoch(id)
+            self.epoch_here(id)
         })
     }
 
-    /// [`Repository::export_epoch`]. [`Action::Read`] with the epoch as the
-    /// target's id.
+    /// [`Repository::export_epoch`], for an epoch of this namespace.
+    /// [`Action::Read`] with the epoch as the target's id.
     pub fn export_epoch(&self, id: &str) -> Result<serde_json::Value, RepoError> {
         self.read(
             "export_epoch",
             self.here().with_id(id),
             Reach::Nothing,
-            |_| self.view.export_epoch(id),
+            |_| {
+                self.epoch_here(id)?;
+                self.view.export_epoch(id)
+            },
         )
+    }
+
+    /// The epoch `id`, if it's this namespace's: one [`Self::list_epochs`]
+    /// lists. Another namespace's reads as not found, as a missing one does.
+    fn epoch_here(&self, id: &str) -> Result<Epoch, RepoError> {
+        let epoch = self.view.get_epoch(id)?;
+        if epoch.namespace.as_deref() != Some(self.namespace().as_str()) {
+            return Err(RepoError::RefNotFound(format!("epoch not found: {id}")));
+        }
+        Ok(epoch)
     }
 
     // -----------------------------------------------------------------------
@@ -1438,24 +1476,32 @@ impl ScopedRepo {
         )
     }
 
-    /// [`Repository::history_report`]. [`Action::Admin`].
+    /// [`Repository::history_report`] for this namespace: the commits the
+    /// history rollups attribute to it. [`Action::Read`] in the namespace,
+    /// or [`Action::Admin`] with `store`, whose store shape covers the whole
+    /// store.
     pub fn history_report(
         &self,
-        namespace: Option<&str>,
         velocity_by: &str,
         milestone_limit: usize,
         refresh: bool,
         store: bool,
     ) -> Result<serde_json::Value, RepoError> {
+        let action = if store { Action::Admin } else { Action::Read };
         self.look(
             "history_report",
-            Action::Admin,
+            action,
             self.here(),
             Reach::Nothing,
             None,
             |_| {
-                self.view
-                    .history_report(namespace, velocity_by, milestone_limit, refresh, store)
+                self.view.history_report(
+                    Some(self.namespace().as_str()),
+                    velocity_by,
+                    milestone_limit,
+                    refresh,
+                    store,
+                )
             },
         )
     }

@@ -34,7 +34,7 @@ fn a_new_file_is_stamped_and_an_unstamped_one_is_stamped_on_open() {
     let dir = tempdir();
     let path = dir.join("store.db");
     drop(SqliteStorage::open(&path).unwrap());
-    assert_eq!(stamp(&path), (1, 1));
+    assert_eq!(stamp(&path), (2, 1));
 
     // A file from before the stamp: every build understands it.
     Connection::open(&path)
@@ -42,7 +42,7 @@ fn a_new_file_is_stamped_and_an_unstamped_one_is_stamped_on_open() {
         .execute_batch("DROP TABLE asg_schema;")
         .unwrap();
     drop(SqliteStorage::open(&path).unwrap());
-    assert_eq!(stamp(&path), (1, 1));
+    assert_eq!(stamp(&path), (2, 1));
 }
 
 #[test]
@@ -88,7 +88,7 @@ fn a_file_needing_a_newer_build_is_refused_and_left_alone() {
             supported,
         } => {
             assert_eq!(*backend, "sqlite");
-            assert_eq!((*found, *compatible_from, *supported), (9, 8, 1));
+            assert_eq!((*found, *compatible_from, *supported), (9, 8, 2));
         }
         other => panic!("expected SchemaTooNew, got {other:?}"),
     }
