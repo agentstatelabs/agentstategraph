@@ -685,15 +685,50 @@ view, so nothing below it needed a context threaded in.
   stamps the options on the way in as well, because the taint hook runs
   before the commit is built and judges `options.agent_id`.
 - **Delegation:** a chain must connect the principal to the agent, unexpired.
-  It is checked at `scoped()` and before each write. Its scopes aren't
+  It is checked at `scoped()` and before each operation. Its scopes aren't
   evaluated: that is t-002's authorizer.
 - **Speculations:** each carries an owner, the principal and namespace that
   made it; a plain repository's have none. The manager answers only for the
   caller's own, so another caller's handle reads as not found. A call drops
   GC pins only for a speculation it owns, since handle ids are global.
-- **Not covered by `ScopedRepo`:** store-wide operations stay on
-  `Repository`. `fork_namespace` is unchanged, and the surfaces still use it
-  until t-007.
+- **Not covered by `ScopedRepo`:** sync and `cross_namespace_merge` stay
+  on `Repository`. `fork_namespace` is unchanged, and the surfaces still use
+  it until t-007.
+
+*Then (t-002): the choke point.* `crate::authz` holds `Authorizer`,
+`AuditSink`, `Action`, `Target`, `Decision` and `AuditEvent`. Every
+`ScopedRepo` operation, and every `ScopedReminders` operation, calls one
+`Guard::permit`, which does these in order:
+1. checks the delegation;
+2. applies the built-in rules (the `/_meta` and `/_meta/_secret` guards and
+   the reserved refs, refused with the same errors as plain calls, before the
+   authorizer is asked);
+3. asks the authorizer;
+4. resolves an `AllowExcept` against how much of the tree the operation
+   reaches;
+5. records the decision. Under the default `Required` mode, an allowed
+   operation whose record fails doesn't run.
+
+`Guard::finish` records a state change's outcome and its commit. The
+outcome record can't undo the change, so its failure is logged.
+- **Reach decides what an exception means.**
+  - *Nothing* (history, epochs, sessions, admin): the exception doesn't
+    apply.
+  - *Redacted*: the operation's output drops what's under the exceptions,
+    and it's refused only when its own path is excepted.
+  - *Whole*: an `Object` read, a write, a merge or `stats` is refused when
+    an exception overlaps it.
+- **Enforcement mode is a type, not a runtime mode** (decided 2026-11-28).
+  `Repository::guarded` consumes the repository and returns a
+  `GuardedRepository` whose only way in is `scoped`. So there's no unscoped
+  call to refuse with `ContextRequired`: one doesn't compile. A plain
+  repository's handles use `AllowAll` and `NoAudit`.
+- **Coverage.** `tests/authz.rs` reads `src/scoped.rs` for the operations
+  (public methods less accessors, plus the reminder store's methods). It
+  requires each to fail under `DenyAll`, change nothing and leave one
+  `Denied` record, so a new method without a table entry fails.
+- Reads need a live delegation too, since every operation goes through the
+  same check.
 
 - **`ScopedRepo`** exposes the `Repository` operations. Every one of
   them:
@@ -711,8 +746,10 @@ view, so nothing below it needed a context threaded in.
     the first authorizer rules, applied at one choke point.
 - **`AuditSink::record(event)`** receives every decision and every
   mutation (context, action, target, decision, resulting commit, time).
-- **Enforcement mode.** With an `Authorizer` configured, unscoped
-  `Repository` methods return `ContextRequired`; only `scoped()` works.
+- **Enforcement mode.** With an `Authorizer` configured, only `scoped()`
+  works. As built, that's a type: `Repository::guarded` returns a
+  `GuardedRepository` with no unscoped methods, so an unscoped call doesn't
+  compile (rather than returning `ContextRequired`; decided 2026-11-28).
   With no `Authorizer`, unscoped methods behave exactly as today, so
   local single-user use and the language bindings don't change.
 
@@ -737,7 +774,7 @@ view, so nothing below it needed a context threaded in.
 | Task | Description | Wave |
 |------|-------------|------|
 | t-001 | **`CallContext` and `ScopedRepo`.** Add the per-call handle. Move the active session, epoch and namespace from `Repository` fields into the context. The existing setters stay as the default context for unscoped single-user use. Build `CommitOptions` from the context, so every commit records the host-verified principal, the acting agent and the delegation chain; this resolves Plan C t-004 by wiring delegation. Scope speculation handles to the principal that created them. Key them by namespace, so a namespaced speculation is reachable (the bug class in Plan E t-005). *As built (unreleased):* see "Then (t-001)" above. The surfaces move onto it in t-007. | 1 |
-| t-002 | **`Authorizer` and `AuditSink`, behind one choke point.** Define both traits. The defaults allow everything and record nothing. Route every `ScopedRepo` operation through a single internal enforcement path, and re-express the reserved-path guards as built-in rules there. Add the enforcement mode (`ContextRequired`). **Coverage test:** with a deny-all authorizer, every public operation must fail, enumerated so that a new method without a check fails the test. An audit failure fails the operation, and a host can configure best effort instead (decided 2026-10-29). | 1 |
+| t-002 | **`Authorizer` and `AuditSink`, behind one choke point.** Define both traits. The defaults allow everything and record nothing. Route every `ScopedRepo` operation through a single internal enforcement path, and re-express the reserved-path guards as built-in rules there. Add the enforcement mode (`ContextRequired`). **Coverage test:** with a deny-all authorizer, every public operation must fail, enumerated so that a new method without a check fails the test. An audit failure fails the operation, and a host can configure best effort instead (decided 2026-10-29). *As built (unreleased):* see "Then (t-002)" above. The enforcement mode is the `GuardedRepository` type rather than a runtime `ContextRequired` (decided 2026-11-28). | 1 |
 | t-003 | **Several stores per process.** Add a `StoreProvider` trait, `open(store_id) -> Arc<Repository>`, with two implementations. **Postgres:** one shared pool; each store is a cheap view keyed by the existing `tenant_id` column; each transaction sets `SET LOCAL app.store_id`; Row-Level Security policies on every table, under an app role without `BYPASSRLS`, so a query that forgets the filter returns nothing. **SQLite:** one file per store under a directory. Bound per-store in-memory state (watchers, speculations) with eviction. Builds on Plan D t-004 (transactions). Plan G's reference hub uses the Postgres half. *As built, the Postgres half:* `PostgresStorage::for_tenant` opens a store on the shared pool (1.4.2). Row-level security checks `asg.tenant`, which every checkout sets for the session, not per transaction, since most statements run outside one; the policies are off until `set_row_security` switches them on per database. *Decided 2026-10-29:* that half is all of it; the trait, the SQLite file per store and the bounded per-store state are dropped, and hosts cache stores themselves. | 1 |
 | t-004 | **Policy-backed `Authorizer`.** An `Authorizer` implementation backed by the policy crate, with Cedar evaluated in-process through the `cedar-policy` crate instead of the `cedar` CLI (today one subprocess per evaluation, `agentstategraph-policy-cedar/src/lib.rs:169`). Pass real principal attributes and groups from the context instead of an empty `Agent::"<id>"`. Make `/policies` a protected path that only policy APIs can write. | 2 |
 | t-005 | **Namespace read isolation.** Commit-id and prefix resolution only sees commits reachable from the context's namespace, through a commit → namespace index maintained on ref moves; measure it against a reachability walk first. Filter sessions, history rollups and control-ref records (Plan G t-001) by namespace. Make cross-namespace reads an explicit authorizer action. | 2 |
@@ -749,8 +786,8 @@ view, so nothing below it needed a context threaded in.
 ### Acceptance
 
 - With an `Authorizer` configured, every public operation goes through
-  it. The deny-all coverage test proves this, and unscoped calls fail
-  with `ContextRequired`.
+  it. The deny-all coverage test proves this, and unscoped calls don't
+  compile (`GuardedRepository`).
 - Two callers in one process, in different namespaces and sessions,
   don't affect each other's reads, writes or speculations.
 - Commits record the host-verified principal, the acting agent and the

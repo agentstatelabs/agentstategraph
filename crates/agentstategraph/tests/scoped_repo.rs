@@ -232,7 +232,7 @@ fn speculations_belong_to_their_principal_and_namespace() {
         alice_again.spec_get(spec, "/draft").unwrap(),
         json!("alice").into_object()
     );
-    assert_eq!(alice_again.list_speculations().len(), 1);
+    assert_eq!(alice_again.list_speculations().unwrap().len(), 1);
 
     // Nobody else does: another principal, the same principal elsewhere,
     // or a plain call.
@@ -270,7 +270,7 @@ fn speculations_belong_to_their_principal_and_namespace() {
             .is_err()
     );
     assert!(repo.discard_speculation(spec).is_err());
-    assert!(mallory.list_speculations().is_empty());
+    assert!(mallory.list_speculations().unwrap().is_empty());
     assert!(repo.list_speculations().is_empty());
 
     // A plain speculation is the plain repository's alone.
@@ -408,8 +408,9 @@ fn a_context_that_doesnt_hold_is_refused() {
     invalid_context(alice.speculate("main", None), "expired");
     invalid_context(alice.create_epoch("e1", "late", vec![]), "expired");
     assert!(repo.get_json("main", "/b").is_err());
-    // Reads don't need a live delegation.
-    assert_eq!(alice.get_json("main", "/a").unwrap(), json!(1));
+    // Nor can it read: the agent no longer acts for the principal.
+    invalid_context(alice.get_json("main", "/a"), "expired");
+    assert_eq!(repo.get_json("main", "/a").unwrap(), json!(1));
 
     // A session scoped to one namespace can't be used in another.
     let head = repo.head("main").unwrap();
@@ -451,8 +452,7 @@ fn reminders_commit_as_the_caller() {
     let alice = repo
         .scoped(caller("agent/a", "human/alice", "team-a").with_device("laptop"))
         .unwrap();
-    let store = alice.reminders().unwrap();
-    assert_eq!(store.context().agent_id, "agent/a");
+    let store = alice.reminders();
     let manager = ReminderManager::new(Arc::new(store) as Arc<dyn ReminderStore>);
     manager
         .create(agentstategraph_reminders::CreateReminder::new(
