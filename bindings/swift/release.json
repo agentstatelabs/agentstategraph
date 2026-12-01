@@ -1,6 +1,6 @@
 {
-  "asset": "agentstategraph-swift-v1.8.0.xcframework.zip",
-  "checksum": "6390fa7d302f5df5d408a266bb8ef938176680298a3992ce09095cdc860c240c",
-  "source_sha": "de293c1d5f37b50bb5d427d0796d86bcd8c8f7cc",
-  "version": "1.8.0"
+  "asset": "agentstategraph-swift-v1.9.0.xcframework.zip",
+  "checksum": "99c1ab184380ec8b7e674ede77d01e8a0a5b48c0adb57eb7ce397beac4ae4dd7",
+  "source_sha": "c1f4be8fe7e934c3e7367dd53630411aa5540012",
+  "version": "1.9.0"
 }
