@@ -8,6 +8,7 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 ## [Unreleased]
 
 ### Added
+- **`AsyncRepository` and `AsyncScopedRepo`, behind the `async` feature** (DESIGN.md Plan F t-006). They run calls on tokio's blocking pool, so a tokio host's worker threads don't wait on storage. `run(|repo| ...)` takes any call; `get_json`, `set_json`, `delete`, `merge` and `log` have async methods, and a scoped handle's `call` runs the shared JSON operations. A panic in a call resumes in the awaiting task.
 - **Scoped handles in the C ABI and every binding** (DESIGN.md Plan F t-012). A binding makes one caller's handle from a context (`agent_id`, and optionally `principal`, `namespace`, `session`, `epoch`, `device`, `request_id`, `groups`, `attributes`, `delegation`) and acts through it. The handle works in the context's namespace and stamps the caller on every commit.
   - **One operation set, written once.** `agentstategraph::ops` holds it: state, branches, merges, history, the explorer, speculations, epochs, taints, quarantines and watches, sessions, namespaces and GC (`ops::OPERATIONS`). `ops::context_from_json` reads a context, `ops::call` runs an operation, and `ops::reply` wraps the answer as `{"ok": ...}` or `{"error": ..., "code": ...}`. A request's `category` of `migrate` stays `Custom("Migrate-requested")`, as through the C ABI.
   - **C ABI:** `agentstategraph_scoped(repo, context_json, error_out)`, `agentstategraph_scoped_call`, `agentstategraph_scoped_operations` and `agentstategraph_scoped_free`, in both shipped headers.
@@ -23,6 +24,22 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   - **`ScopedReminders`** saves a reminder in the handle's namespace and refuses one naming another. An update keeps a reminder's namespace.
   - **The MCP taint tools** (`agentstategraph_taint`, `_untaint`, `_quarantine`, `_unquarantine`, `_watch`, `_unwatch`, `_list_taints`, `_check_taint`, `_policy_evaluate_change_with_taints`) take an optional `namespace`.
   - **Schema.** SQLite moves to schema 3 and Postgres to schema 10. Each adds `namespace` columns to the taints and reminders tables, and makes the active-taint index per namespace under the same name. Both are expand migrations: a build of 1.8.0 keeps working on the result, and makes store-wide records. Until a newer build reconciles the control ref again, an older build's reconcile rebuilds namespaced taints as store-wide.
+
+### Changed
+- **Merge bases and seal checks read what changed, not the whole history** (DESIGN.md Plan F t-006). On a history of 100,000 commits:
+
+  | | Before, every time | First call | After that |
+  |---|---|---|---|
+  | merge base of two short branches, SQLite | 0.66 s | 1.3–1.8 s | 0.1 ms |
+  | merge base, Postgres | 14.8 s | 4–6 s | 6–19 ms |
+  | refusing a rewind of `main` that orphans sealed commits, SQLite | 0.59 s | 0.2 s | 30 ms |
+  | the same, Postgres | 15.1 s | 0.5–1 s | 60–110 ms |
+
+  - **Commit generations.** Each commit's generation (its longest path back to a root) is kept in a derived table. A merge base is found by a walk in generation order that stops at the first commit both sides reach, the one the full search picked, ties included. The first walk over an unfilled history fills it, in one bulk walk past 512 commits. A commit above one the store doesn't hold (a shallow boundary) gets no stored generation. `CommitStore` gains `commit_generations_supported`, `commit_generations` and `set_commit_generations`, whose defaults keep none, so a custom backend still compiles and walks whole histories.
+  - **A bounded seal check.** A rewind of `main` checks only the commits it would orphan: the walk stops once everything left is reachable from the new head. It looks them up in a sealed-commit index, which indexes any epoch sealed since it was last asked (by an older build too). A sealed commit that the old head didn't reach either was orphaned before, not by this move, and isn't reported. `EpochStore` gains `sealed_index_supported` and `sealed_epochs_of`, with defaults that keep no index, and then the full check runs.
+  - **Bulk reachability.** Sealing an epoch and the full seal check walk the history in one query (`list_commits_dag`) rather than a read per commit: on Postgres, sealing at 100,000 commits went from 16 s to 3 s. A seal's set, and its hash, are unchanged.
+  - **Schema.** SQLite moves to schema 4 and Postgres to schema 11, adding `commit_generations`, `epoch_sealed_commits` and `epoch_sealed_indexed`. Both are expand migrations. On Postgres the three are tenant tables, with the tenant policy.
+  - `MemoryStorage::without_host_indexes()` makes a memory store without either, as a custom backend behaves.
 
 ## [v1.8.0] — 2026-12-01
 

@@ -17,6 +17,9 @@ sqlite = ["agentstategraph-storage/sqlite"]
 # Sync between stores (DESIGN.md Plan G): bundles, compressed with zstd,
 # and the push filters' credential patterns.
 sync = ["dep:zstd", "dep:regex"]
+# AsyncRepository (DESIGN.md Plan F t-006): runs calls on tokio's blocking
+# pool, so a tokio host's reactor threads don't wait on storage.
+async = ["dep:tokio"]
 
 [dependencies]
 agentstategraph-core = { workspace = true }
@@ -34,6 +37,7 @@ tracing = "0.1"
 metrics = "0.24"
 zstd = { version = "0.13", optional = true }
 regex = { version = "1", optional = true }
+tokio = { version = "1", features = ["rt"], optional = true }
 
 [dev-dependencies]
 # tests/backend_conformance.rs runs every built-in backend, Postgres included
@@ -42,3 +46,5 @@ agentstategraph-storage = { workspace = true, features = ["sqlite", "memory", "p
 # tests/telemetry.rs records the repository's spans and metrics in memory.
 oxtel-sdk = "0.3"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
+# tests/async_repo.rs drives AsyncRepository on a tokio runtime.
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

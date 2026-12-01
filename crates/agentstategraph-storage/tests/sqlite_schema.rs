@@ -34,7 +34,7 @@ fn a_new_file_is_stamped_and_an_unstamped_one_is_stamped_on_open() {
     let dir = tempdir();
     let path = dir.join("store.db");
     drop(SqliteStorage::open(&path).unwrap());
-    assert_eq!(stamp(&path), (3, 1));
+    assert_eq!(stamp(&path), (4, 1));
 
     // A file from before the stamp: every build understands it.
     Connection::open(&path)
@@ -42,7 +42,7 @@ fn a_new_file_is_stamped_and_an_unstamped_one_is_stamped_on_open() {
         .execute_batch("DROP TABLE asg_schema;")
         .unwrap();
     drop(SqliteStorage::open(&path).unwrap());
-    assert_eq!(stamp(&path), (3, 1));
+    assert_eq!(stamp(&path), (4, 1));
 }
 
 #[test]
@@ -88,7 +88,7 @@ fn a_file_needing_a_newer_build_is_refused_and_left_alone() {
             supported,
         } => {
             assert_eq!(*backend, "sqlite");
-            assert_eq!((*found, *compatible_from, *supported), (9, 8, 3));
+            assert_eq!((*found, *compatible_from, *supported), (9, 8, 4));
         }
         other => panic!("expected SchemaTooNew, got {other:?}"),
     }
@@ -135,7 +135,7 @@ fn a_version_2_file_gets_namespaced_taints_and_reminders() {
         .unwrap();
 
     let store = SqliteStorage::open(&path).unwrap();
-    assert_eq!(stamp(&path), (3, 1));
+    assert_eq!(stamp(&path), (4, 1));
     assert_eq!(store.get_taint("old").unwrap().unwrap().namespace, None);
     let in_ns = |id: &str, ns: Option<&str>| Taint {
         id: id.to_string(),

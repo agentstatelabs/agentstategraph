@@ -2623,7 +2623,10 @@ impl Repository {
     /// that relationship, so it has nothing to enforce. Epochs created from
     /// v1.1.0 onward are stamped at creation, and
     /// [`Repository::assign_epoch_namespace`] settles older ones deliberately.
-    fn epoch_binds_namespace(epoch: &agentstategraph_core::Epoch, ns: &Namespace) -> bool {
+    pub(crate) fn epoch_binds_namespace(
+        epoch: &agentstategraph_core::Epoch,
+        ns: &Namespace,
+    ) -> bool {
         match epoch.namespace.as_deref() {
             Some(owner) => owner == ns.as_str(),
             None => false,
@@ -3719,6 +3722,14 @@ impl Repository {
         if a == b {
             return Ok(*a);
         }
+        // With generations (DESIGN.md Plan F t-006), a walk in generation
+        // order stops at the merge base, reading only the commits since the
+        // two sides diverged.
+        if self.generations_supported() {
+            return self.merge_base_by_generation(a, b)?.ok_or_else(|| {
+                RepoError::RefNotFound("no common ancestor between refs".to_string())
+            });
+        }
         // Linear in the two histories: every commit is read from storage once,
         // and generation depth is computed for all of them in one pass. This
         // used to recompute depth from scratch for each common ancestor,
@@ -3875,20 +3886,21 @@ impl Repository {
     /// Walk the commit DAG backwards from `head`, returning every reachable
     /// commit id (including `head` itself). Follows every parent — merge
     /// commits include both sides.
+    ///
+    /// One bulk walk ([`CommitStore::list_commits_dag`]), a single query on
+    /// Postgres and SQLite, rather than a read per commit: on Postgres, a
+    /// history of 100,000 commits took 15 s a read at a time (DESIGN.md Plan
+    /// F t-006). As before, the ids of commits the store doesn't hold are in
+    /// too (the head, a parent past a shallow boundary), though their own
+    /// parents can't be followed: a seal's set, and so its hash, is what it
+    /// was.
+    ///
+    /// [`CommitStore::list_commits_dag`]: agentstategraph_storage::CommitStore::list_commits_dag
     fn reachable_commits_from(&self, head: &ObjectId) -> Result<Vec<ObjectId>, RepoError> {
-        let mut seen = std::collections::HashSet::new();
-        let mut stack = vec![*head];
-        while let Some(id) = stack.pop() {
-            if !seen.insert(id) {
-                continue;
-            }
-            if let Some(commit) = self.storage.get_commit(&id)? {
-                for p in &commit.parents {
-                    if !seen.contains(p) {
-                        stack.push(*p);
-                    }
-                }
-            }
+        let mut seen = std::collections::HashSet::from([*head]);
+        for commit in self.storage.list_commits_dag(head, usize::MAX)?.commits {
+            seen.insert(commit.id);
+            seen.extend(commit.parents);
         }
         Ok(seen.into_iter().collect())
     }
@@ -4003,7 +4015,15 @@ impl Repository {
         if !self.seal_check_needed(ref_name, old_head, new_target)? {
             return Ok(());
         }
-        let violations = self.check_epoch_seal_violations(new_target)?;
+        // With generations and the sealed-commit index (DESIGN.md Plan F
+        // t-006), only the commits this move orphans are looked up.
+        let store = self.taint_storage();
+        let violations = match old_head {
+            Some(old) if store.commit_generations_supported() && store.sealed_index_supported() => {
+                self.seal_violations_of_move(old, new_target)?
+            }
+            _ => self.check_epoch_seal_violations(new_target)?,
+        };
         if violations.is_empty() {
             return Ok(());
         }

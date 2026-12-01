@@ -83,8 +83,9 @@ fn an_older_database_is_upgraded_once_and_then_left_alone() {
     // one from before the version stamp (version 1), epoch seal digests, the
     // version 2 history and search tables, the version 3 GC columns, the
     // version 4 commit traces, the version 5 tenant policies, the version 7
-    // exact columns, the version 8 namespace commit index, and the version 10
-    // taint and reminder namespaces.
+    // exact columns, the version 8 namespace commit index, the version 10
+    // taint and reminder namespaces, and the version 11 generations and
+    // sealed-commit index.
     let old = PostgresStorage::connect_tenant_blocking(&db, "t", 2).unwrap();
     let commit = |tag: &str, parents: &[ObjectId]| -> Commit {
         let root = old.put_object(&Object::string(tag)).unwrap();
@@ -111,7 +112,8 @@ fn an_older_database_is_upgraded_once_and_then_left_alone() {
          ALTER TABLE commits DROP COLUMN xid;
          DROP TABLE asg_history_cursor, asg_history_commit_rollup, asg_history_milestone,
                     leaf_rows, leaf_index_refs, gc_pending_roots, commit_traces,
-                    namespace_commits, namespace_commits_built;
+                    namespace_commits, namespace_commits_built, commit_generations,
+                    epoch_sealed_commits, epoch_sealed_indexed;
          ALTER TABLE objects DROP COLUMN written_at, DROP COLUMN exact;
          ALTER TABLE commits DROP COLUMN exact;
          DROP INDEX idx_taints_unique_active;
@@ -139,7 +141,7 @@ fn an_older_database_is_upgraded_once_and_then_left_alone() {
             &db,
             "SELECT version::BIGINT FROM asg_schema WHERE component = 'postgres'"
         ),
-        10,
+        11,
         "the upgrade stamps the schema version"
     );
     assert_eq!(
@@ -148,7 +150,7 @@ fn an_older_database_is_upgraded_once_and_then_left_alone() {
             "SELECT compatible_from::BIGINT FROM asg_schema WHERE component = 'postgres'"
         ),
         9,
-        "and the oldest version a build must understand: version 9 drops an index older builds walk through, and version 10 only adds"
+        "and the oldest version a build must understand: version 9 drops an index older builds walk through, and versions 10 and 11 only add"
     );
     // Rows from before the exact column read as before, and new ones can
     // hold U+0000.
@@ -205,6 +207,16 @@ fn an_older_database_is_upgraded_once_and_then_left_alone() {
                 .unwrap()
                 .is_empty(),
         "the namespace commit index is back"
+    );
+    storage.set_commit_generations(&[(merge.id, 2)]).unwrap();
+    assert_eq!(
+        storage.commit_generations(&[merge.id]).unwrap(),
+        [Some(2)],
+        "the generations table is back"
+    );
+    assert!(
+        storage.sealed_epochs_of(&[merge.id]).unwrap().is_empty(),
+        "the sealed-commit index is back"
     );
     storage
         .leaf_index_build("default", "main", &[("/a".into(), "found".into())])
@@ -321,7 +333,7 @@ fn a_version_8_database_loses_the_walk_index_and_needs_version_9() {
             "SELECT (version * 100 + compatible_from)::BIGINT FROM asg_schema
              WHERE component = 'postgres'"
         ),
-        1009,
+        1109,
         "and needs a build that understands version 9: an older one walks through the index"
     );
 

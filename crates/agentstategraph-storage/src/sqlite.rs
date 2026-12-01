@@ -38,11 +38,14 @@ use crate::traits::{
 /// namespace rather than per store (Plan F t-011). An expand: an older build
 /// ignores the column and makes store-wide taints and reminders, which the
 /// index still keeps one of per `(path, name, kind)`.
+/// 4: `commit_generations`, `epoch_sealed_commits` and `epoch_sealed_indexed`
+/// (Plan F t-006). An expand: an older build ignores them, and an epoch it
+/// seals is indexed when the index is next asked.
 ///
 /// Migrations expand, then contract, as on Postgres: one that only adds
 /// leaves [`SCHEMA_COMPATIBLE_FROM`] alone, and one that removes or changes
 /// what an older build uses raises it to its own version.
-const SCHEMA_VERSION: i32 = 3;
+const SCHEMA_VERSION: i32 = 4;
 
 /// The oldest schema version a build must understand to use a file this build
 /// has set up. A build refuses a file stamped above its own
@@ -316,6 +319,22 @@ impl SqliteStorage {
             ) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS namespace_commits_built (
                 namespace TEXT PRIMARY KEY
+            );
+            -- Commit generations, and which epochs seal each commit (version
+            -- 4, Plan F t-006). Derived and rebuildable: see
+            -- CommitStore::commit_generations_supported and
+            -- EpochStore::sealed_index_supported.
+            CREATE TABLE IF NOT EXISTS commit_generations (
+                commit_id  BLOB PRIMARY KEY,
+                generation INTEGER NOT NULL
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS epoch_sealed_commits (
+                commit_id BLOB NOT NULL,
+                epoch_id  TEXT NOT NULL,
+                PRIMARY KEY (commit_id, epoch_id)
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS epoch_sealed_indexed (
+                epoch_id TEXT PRIMARY KEY
             );
             CREATE INDEX IF NOT EXISTS idx_epochs_status ON epochs(status);
             CREATE INDEX IF NOT EXISTS idx_sessions_agent ON sessions(agent_id);
@@ -1254,6 +1273,64 @@ impl CommitStore for SqliteStorage {
             }
         }
         Ok(ids)
+    }
+
+    fn commit_generations_supported(&self) -> bool {
+        true
+    }
+
+    fn commit_generations(&self, ids: &[ObjectId]) -> Result<Vec<Option<u64>>, StorageError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare_cached("SELECT generation FROM commit_generations WHERE commit_id = ?1")
+            .map_err(|e| StorageError::Backend(format!("prepare generations: {e}")))?;
+        ids.iter()
+            .map(|id| {
+                stmt.query_row([id.as_bytes().as_slice()], |row| row.get::<_, i64>(0))
+                    .optional()
+                    .map(|g| g.map(|g| g as u64))
+                    .map_err(|e| StorageError::Backend(format!("read generation: {e}")))
+            })
+            .collect()
+    }
+
+    /// Skipped while a GC sweep holds the write lock: the sweep asks for
+    /// merge bases while it holds it, and a write would wait on the sweep
+    /// itself. Generations are derived, so the next walk stores them.
+    fn set_commit_generations(&self, entries: &[(ObjectId, u64)]) -> Result<(), StorageError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        if self
+            .gc_conn
+            .lock()
+            .map_err(|e| StorageError::Backend(e.to_string()))?
+            .is_some()
+        {
+            return Ok(());
+        }
+        let conn = self.lock_conn()?;
+        if !conn.is_autocommit() {
+            // An in-memory store's sweep holds its lock on this connection.
+            return Ok(());
+        }
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| StorageError::Backend(format!("begin generations: {e}")))?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT OR REPLACE INTO commit_generations (commit_id, generation)
+                     VALUES (?1, ?2)",
+                )
+                .map_err(|e| StorageError::Backend(format!("prepare: {e}")))?;
+            for (id, generation) in entries {
+                stmt.execute(params![id.as_bytes().as_slice(), *generation as i64])
+                    .map_err(|e| StorageError::Backend(format!("write generation: {e}")))?;
+            }
+        }
+        tx.commit()
+            .map_err(|e| StorageError::Backend(format!("commit generations: {e}")))
     }
 
     fn history_extract_batch(&self, batch_size: usize) -> Result<usize, StorageError> {
@@ -3003,6 +3080,69 @@ impl EpochStore for SqliteStorage {
             )));
         }
         Ok(())
+    }
+
+    fn sealed_index_supported(&self) -> bool {
+        true
+    }
+
+    /// Indexes any sealed epoch not yet indexed (sealed since the last call,
+    /// perhaps by an older build), then looks each commit up.
+    fn sealed_epochs_of(
+        &self,
+        commits: &[ObjectId],
+    ) -> Result<Vec<(ObjectId, String)>, StorageError> {
+        let conn = self.lock_conn()?;
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| StorageError::Backend(format!("begin sealed index: {e}")))?;
+        let unindexed: Vec<(String, String)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, sealed_commits FROM epochs
+                     WHERE status IN ('Sealed', 'Archived')
+                       AND id NOT IN (SELECT epoch_id FROM epoch_sealed_indexed)",
+                )
+                .map_err(|e| StorageError::Backend(format!("unindexed epochs: {e}")))?;
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+                .map_err(|e| StorageError::Backend(format!("unindexed epochs: {e}")))?
+        };
+        for (epoch, sealed) in &unindexed {
+            let sealed: Vec<ObjectId> = serde_json::from_str(sealed)
+                .map_err(|e| StorageError::Serialization(format!("sealed_commits: {e}")))?;
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO epoch_sealed_commits (commit_id, epoch_id)
+                     VALUES (?1, ?2)",
+                )
+                .map_err(|e| StorageError::Backend(format!("prepare: {e}")))?;
+            for id in &sealed {
+                stmt.execute(params![id.as_bytes().as_slice(), epoch])
+                    .map_err(|e| StorageError::Backend(format!("index sealed commit: {e}")))?;
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO epoch_sealed_indexed (epoch_id) VALUES (?1)",
+                [epoch],
+            )
+            .map_err(|e| StorageError::Backend(format!("mark epoch indexed: {e}")))?;
+        }
+        let mut found = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare_cached("SELECT epoch_id FROM epoch_sealed_commits WHERE commit_id = ?1")
+                .map_err(|e| StorageError::Backend(format!("prepare: {e}")))?;
+            for id in commits {
+                let epochs = stmt
+                    .query_map([id.as_bytes().as_slice()], |row| row.get::<_, String>(0))
+                    .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+                    .map_err(|e| StorageError::Backend(format!("sealed lookup: {e}")))?;
+                found.extend(epochs.into_iter().map(|epoch| (*id, epoch)));
+            }
+        }
+        tx.commit()
+            .map_err(|e| StorageError::Backend(format!("commit sealed index: {e}")))?;
+        Ok(found)
     }
 
     fn set_commit_epoch(&self, commit_id: &ObjectId, epoch_id: &str) -> Result<(), StorageError> {

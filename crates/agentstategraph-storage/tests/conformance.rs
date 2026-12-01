@@ -1185,6 +1185,70 @@ fn taints_round_trip(f: &Fixture) {
         .expect("a resolved taint doesn't block a new one on the same path");
 }
 
+/// Generations round-trip, and a later write replaces one (Plan F t-006).
+fn commit_generations_round_trip(f: &Fixture) {
+    let s = f.store();
+    assert!(s.commit_generations_supported());
+    let (a, b, c) = (
+        ObjectId::hash(b"gen a"),
+        ObjectId::hash(b"gen b"),
+        ObjectId::hash(b"gen c"),
+    );
+    assert_eq!(s.commit_generations(&[a, b]).unwrap(), [None, None]);
+    s.set_commit_generations(&[(a, 0), (b, 7)]).unwrap();
+    assert_eq!(
+        s.commit_generations(&[b, c, a]).unwrap(),
+        [Some(7), None, Some(0)]
+    );
+    s.set_commit_generations(&[(b, 8)]).unwrap();
+    assert_eq!(s.commit_generations(&[b]).unwrap(), [Some(8)]);
+    assert_eq!(
+        s.commit_generations(&[]).unwrap(),
+        Vec::<Option<u64>>::new()
+    );
+}
+
+/// The sealed-commit index answers for every sealed epoch, including one
+/// sealed after the index was last asked, as an older build seals without
+/// indexing (Plan F t-006).
+fn sealed_commit_index(f: &Fixture) {
+    let s = f.store();
+    assert!(s.sealed_index_supported());
+    let ids: Vec<ObjectId> = (0..6)
+        .map(|i| ObjectId::hash(format!("sealed {i}").as_bytes()))
+        .collect();
+    s.create_epoch(&epoch("first")).unwrap();
+    s.seal_epoch("first", "done", Utc::now(), &ids[0..3], &zero_hash())
+        .unwrap();
+    s.create_epoch(&epoch("open")).unwrap();
+    let mut found = s.sealed_epochs_of(&ids).unwrap();
+    found.sort();
+    let mut expected: Vec<(ObjectId, String)> = ids[0..3]
+        .iter()
+        .map(|id| (*id, "first".to_string()))
+        .collect();
+    expected.sort();
+    assert_eq!(found, expected);
+
+    // Sealed after the last answer: indexed before the next one.
+    s.create_epoch(&epoch("second")).unwrap();
+    s.seal_epoch("second", "done", Utc::now(), &ids[2..5], &zero_hash())
+        .unwrap();
+    let mut found = s.sealed_epochs_of(&[ids[2], ids[4], ids[5]]).unwrap();
+    found.sort();
+    let mut expected = vec![
+        (ids[2], "first".to_string()),
+        (ids[2], "second".to_string()),
+        (ids[4], "second".to_string()),
+    ];
+    expected.sort();
+    assert_eq!(found, expected);
+    // An archived epoch still seals its commits.
+    s.archive_epoch("first").unwrap();
+    assert_eq!(s.sealed_epochs_of(&[ids[0]]).unwrap().len(), 1);
+    assert!(s.sealed_epochs_of(&[]).unwrap().is_empty());
+}
+
 /// A taint keeps its namespace, and an active taint is unique per
 /// namespace, a store-wide one counting as a namespace of its own (Plan F
 /// t-011).
@@ -1989,6 +2053,19 @@ fn commit_traces() {
 #[test]
 fn taints() {
     run("taints_round_trip", taints_round_trip);
+}
+
+#[test]
+fn generations() {
+    run(
+        "commit_generations_round_trip",
+        commit_generations_round_trip,
+    );
+}
+
+#[test]
+fn sealed_index() {
+    run("sealed_commit_index", sealed_commit_index);
 }
 
 #[test]

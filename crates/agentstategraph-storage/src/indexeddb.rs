@@ -313,6 +313,18 @@ impl CommitStore for IndexedDbStorage {
     fn all_commit_ids(&self) -> Result<Vec<ObjectId>, StorageError> {
         self.memory.all_commit_ids()
     }
+
+    fn commit_generations_supported(&self) -> bool {
+        self.memory.commit_generations_supported()
+    }
+
+    fn commit_generations(&self, ids: &[ObjectId]) -> Result<Vec<Option<u64>>, StorageError> {
+        self.memory.commit_generations(ids)
+    }
+
+    fn set_commit_generations(&self, entries: &[(ObjectId, u64)]) -> Result<(), StorageError> {
+        self.memory.set_commit_generations(entries)
+    }
 }
 
 impl RefStore for IndexedDbStorage {
@@ -508,6 +520,17 @@ impl EpochStore for IndexedDbStorage {
         self.memory.archive_epoch(id)?;
         self.queue_epoch_snapshot(id)?;
         Ok(())
+    }
+
+    fn sealed_index_supported(&self) -> bool {
+        self.memory.sealed_index_supported()
+    }
+
+    fn sealed_epochs_of(
+        &self,
+        commits: &[ObjectId],
+    ) -> Result<Vec<(ObjectId, String)>, StorageError> {
+        self.memory.sealed_epochs_of(commits)
     }
 }
 
