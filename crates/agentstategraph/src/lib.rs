@@ -19,6 +19,7 @@ pub mod authz;
 pub mod context;
 pub mod control;
 pub mod control_repo;
+pub mod ops;
 pub mod repo;
 pub mod scoped;
 pub mod session;

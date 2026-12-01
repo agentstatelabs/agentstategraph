@@ -67,6 +67,10 @@ symbols = (
     "agentstategraph_repository_capabilities",
     "agentstategraph_fork_namespace",
     "agentstategraph_repository_call",
+    "agentstategraph_scoped",
+    "agentstategraph_scoped_call",
+    "agentstategraph_scoped_operations",
+    "agentstategraph_scoped_free",
 )
 for relative in (
     "bindings/go/agentstategraph.h",

@@ -45,6 +45,12 @@ pub struct SgRepo {
     inner: Arc<Repository>,
 }
 
+/// Opaque handle to one caller's scoped handle on a repository (DESIGN.md
+/// Plan F t-012). Made by [`agentstategraph_scoped`].
+pub struct SgScoped {
+    inner: agentstategraph::ScopedRepo,
+}
+
 /// Opaque handle to a TaskStore.
 pub struct SgTaskStore {
     inner: TaskStore,
@@ -509,6 +515,100 @@ pub extern "C" fn agentstategraph_repository_call(
     match repository_call(&repo.inner, &operation, &request) {
         Ok(value) => json_ok(&value),
         Err(error) => json_err(&error),
+    }
+}
+
+/// A handle for one caller on `repo` (DESIGN.md Plan F t-012), from
+/// `context_json`: a JSON object with `agent_id` and optionally `principal`,
+/// `namespace`, `session`, `epoch`, `device`, `request_id`, `groups`,
+/// `attributes` and `delegation`. The host vouches for every field.
+///
+/// The handle works in the context's namespace and stamps its agent,
+/// principal, delegation and device on every commit. It allows every
+/// operation, as a plain repository's handles do. Returns NULL when the
+/// context doesn't hold (a broken or expired delegation chain, a namespace
+/// other than its session's, malformed JSON); then, if `error_out` isn't
+/// NULL, `*error_out` is set to a message for
+/// [`agentstategraph_free_string`]. Release the handle with
+/// [`agentstategraph_scoped_free`]. It doesn't keep `repo` alive and needs
+/// nothing from it once made.
+#[no_mangle]
+pub extern "C" fn agentstategraph_scoped(
+    repo: *const SgRepo,
+    context_json: *const c_char,
+    error_out: *mut *mut c_char,
+) -> *mut SgScoped {
+    let fail = |message: &str| {
+        if !error_out.is_null() {
+            unsafe { *error_out = to_c_string(message) };
+        }
+        ptr::null_mut()
+    };
+    let Some(repo) = (unsafe { repo.as_ref() }) else {
+        return fail("repo is NULL");
+    };
+    let context: serde_json::Value = match serde_json::from_str(&unsafe { c_to_str(context_json) })
+    {
+        Ok(value) => value,
+        Err(e) => return fail(&format!("invalid context_json: {e}")),
+    };
+    let handle = agentstategraph::ops::context_from_json(&context)
+        .and_then(|context| repo.inner.scoped(context));
+    match handle {
+        Ok(inner) => Box::into_raw(Box::new(SgScoped { inner })),
+        Err(e) => fail(&e.to_string()),
+    }
+}
+
+/// Run `operation` on a scoped handle with `request_json` (a JSON object,
+/// or NULL for none). Returns `{"ok": <result>}`, or `{"error": <message>,
+/// "code": <stable code>}`, as a string for [`agentstategraph_free_string`].
+/// [`agentstategraph_scoped_operations`] lists the operations.
+#[no_mangle]
+pub extern "C" fn agentstategraph_scoped_call(
+    handle: *const SgScoped,
+    operation: *const c_char,
+    request_json: *const c_char,
+) -> *mut c_char {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return json_ok(
+            &serde_json::json!({ "error": "handle is NULL", "code": "invalid_operation" }),
+        );
+    };
+    let operation = unsafe { c_to_str(operation) };
+    let request = if request_json.is_null() {
+        serde_json::Value::Null
+    } else {
+        match serde_json::from_str(&unsafe { c_to_str(request_json) }) {
+            Ok(value) => value,
+            Err(e) => {
+                return json_ok(&serde_json::json!({
+                    "error": format!("invalid request_json: {e}"),
+                    "code": "invalid_operation",
+                }));
+            }
+        }
+    };
+    json_ok(&agentstategraph::ops::reply(agentstategraph::ops::call(
+        &handle.inner,
+        &operation,
+        &request,
+    )))
+}
+
+/// The operations [`agentstategraph_scoped_call`] takes, as a JSON list.
+#[no_mangle]
+pub extern "C" fn agentstategraph_scoped_operations() -> *mut c_char {
+    json_ok(&agentstategraph::ops::OPERATIONS)
+}
+
+/// Free a scoped handle.
+#[no_mangle]
+pub extern "C" fn agentstategraph_scoped_free(handle: *mut SgScoped) {
+    if !handle.is_null() {
+        unsafe {
+            drop(Box::from_raw(handle));
+        }
     }
 }
 

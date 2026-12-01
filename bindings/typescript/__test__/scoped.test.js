@@ -1,0 +1,45 @@
+// Scoped handles (DESIGN.md Plan F t-012).
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+const { AgentStateGraph, ScopedRepository } = require('..');
+
+function team(asg, name) {
+  const handle = asg.scoped({ agent_id: `agent/${name}`, principal: `human/${name}`, namespace: name });
+  handle.call('init');
+  return handle;
+}
+
+test('a handle writes in its namespace as its caller', () => {
+  const asg = new AgentStateGraph();
+  const a = team(asg, 'team-a');
+  const commit = a.set('/x', { error: 'a value, not a failure' }, 'write');
+  assert.ok(commit.length > 0);
+  assert.deepEqual(a.get('/x'), { error: 'a value, not a failure' });
+  const [latest] = a.call('log', { limit: 1 });
+  assert.equal(latest.agent_id, 'agent/team-a');
+  assert.equal(latest.principal, 'human/team-a');
+
+  const b = team(asg, 'team-b');
+  assert.throws(() => b.get('/x'));
+  a.delete('/x', 'remove');
+});
+
+test('failures carry their code', () => {
+  const asg = new AgentStateGraph();
+  const handle = asg.scoped({ agent_id: 'agent/x' });
+  assert.throws(() => handle.call('no.such'), /^Error: invalid_operation: /);
+  assert.throws(() => asg.scoped({ agent_id: 'a', namespace: 'not valid!' }));
+  assert.ok(ScopedRepository.operations().includes('spec.create'));
+});
+
+test('the context comes back', () => {
+  const asg = new AgentStateGraph();
+  const handle = asg.scoped({ agent_id: 'agent/x', groups: ['team-a'], attributes: { clearanceLevel: 3 } });
+  const context = handle.call('context');
+  assert.deepEqual(context.groups, ['team-a']);
+  assert.deepEqual(context.attributes, { clearanceLevel: 3 });
+  assert.equal(context.namespace, 'default');
+});

@@ -47,6 +47,18 @@ export DYLD_LIBRARY_PATH="/path/to/agentstategraph/target/release:$DYLD_LIBRARY_
 A future release will vendor prebuilt libraries per platform so the module
 links without a local Rust build.
 
+## Scoped handles
+
+One caller's handle on a repository (DESIGN.md Plan F t-012). It works in the context's namespace and stamps the context's agent, principal, delegation and device on every commit. `call` runs any operation of the shared set (`ScopedOperations()`); `get`, `set` and `delete` are typed shortcuts. Handles allow every operation, as a plain repository's do: one can read another namespace's commit by id.
+
+```go
+team, err := asg.Scoped(agentstategraph.CallContext{AgentID: "agent/planner", Principal: "human/ana", Namespace: "team-a"})
+defer team.Close()
+team.Call("init", nil)
+team.Set("/plan", map[string]any{"steps": 3}, "draft the plan")
+// A failure is a *ScopedError with a stable Code.
+```
+
 ## Signing note
 
 Ed25519 policy signing and verification are available through the Rust API

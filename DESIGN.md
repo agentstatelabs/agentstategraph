@@ -904,6 +904,31 @@ the record.
 - **The MCP taint tools** take an optional `namespace`, like the other
   tools, since a taint now belongs to one.
 
+*Then (t-012): scoped handles in the bindings.* `agentstategraph::ops` is
+one JSON operation set over a `ScopedRepo`, so the C ABI and the direct Rust
+bindings (Python, TypeScript, WASM) run the same code (decided 2026-12-01:
+one shared set, a generic `call` plus typed `get`, `set` and `delete` per
+binding).
+- **The set.** State, branches, merges, history, the explorer,
+  speculations, epochs, taints, quarantines and watches, sessions,
+  namespaces and GC, named as the C ABI's `repository_call` names them where
+  both have an operation. A context is JSON (`ops::context_from_json`), and
+  every answer is `{"ok": ...}` or `{"error": ..., "code": ...}`, so a
+  stored value with an `error` key isn't taken for a failure. A request's
+  agent is ignored: the handle stamps the context's.
+- **The C ABI** adds `agentstategraph_scoped` (a refused context comes
+  back through `error_out`), `agentstategraph_scoped_call`,
+  `agentstategraph_scoped_operations` and `agentstategraph_scoped_free`.
+  Go, Swift and .NET wrap them; Python, TypeScript and WASM call
+  `ops` directly.
+- **Plain handles only** (decided 2026-12-01). They allow every operation,
+  as a plain repository's handles do, so `ReadAcross` is allowed: a handle
+  can read another namespace's commit by id. Bindings can't yet make
+  handles a `PolicyAuthorizer` checks.
+- **WASM's namespace methods** act through a handle for the namespace, not
+  a fork per call, and the binding remembers each namespaced speculation's
+  namespace by handle id, so the speculation calls find it.
+
 - **`ScopedRepo`** exposes the `Repository` operations. Every one of
   them:
   - fills provenance from the context (principal, agent, delegation,
@@ -953,7 +978,7 @@ the record.
 | t-004 | **Policy-backed `Authorizer`.** An `Authorizer` implementation backed by the policy crate, with Cedar evaluated in-process through the `cedar-policy` crate instead of the `cedar` CLI (today one subprocess per evaluation, `agentstategraph-policy-cedar/src/lib.rs:169`). Pass real principal attributes and groups from the context instead of an empty `Agent::"<id>"`. Make `/policies` a protected path that only policy APIs can write. *As built (1.8):* see "Then (t-004)" above. | 2 |
 | t-005 | **Namespace read isolation.** Commit-id and prefix resolution only sees commits reachable from the context's namespace, through a commit → namespace index maintained on ref moves; measure it against a reachability walk first. Filter sessions, history rollups and control-ref records (Plan G t-001) by namespace. Make cross-namespace reads an explicit authorizer action. *As built (1.8):* see "Then (t-005)" above. Taints and reminders don't record a namespace, so filtering them is t-011. | 2 |
 | t-006 | **Host-friendly performance.** Add an async facade (`AsyncRepository`) that runs operations on a blocking pool, so tokio hosts don't stall reactor threads. Plan D t-002 already frees storage from the caller's runtime. Bound the per-write epoch-seal check: index sealed commits and check only the commits a ref move would orphan, instead of scanning every epoch and walking the reachable graph (`repo.rs:3085-3129`). Add generation numbers to the commit graph so merge-base and bounded walks stop early. *Partly built (2026-11-07):* the seal check now runs only for a move that could orphan a sealed commit: one of `main` onto a commit that isn't its head or built on it (`seal_check_needed`). A write to any other ref, or a commit on `main`'s head, skips it. Before that it cost every write 0.5 s on a 2.5 GB store with 364 epochs, and up to 1.6 s where seals bound. A rewind still scans every epoch and walks the graph, and the async facade and generation numbers aren't built. | 2 |
-| t-007 | **Context through the surfaces.** The MCP server builds a context per call (namespace from the argument, not `fork_namespace`), and so does the HTTP server (principal from the authenticated key, Plan E t-006). Expose `scoped` in the FFI and language bindings once the Rust API settles. ASG's own server stays a single-store reference server, but it uses the same API. *As built (1.8), the servers:* see "Then (t-007)" above. The FFI and bindings are a later task, once a release has the Rust API. | 2 |
+| t-007 | **Context through the surfaces.** The MCP server builds a context per call (namespace from the argument, not `fork_namespace`), and so does the HTTP server (principal from the authenticated key, Plan E t-006). Expose `scoped` in the FFI and language bindings once the Rust API settles. ASG's own server stays a single-store reference server, but it uses the same API. *As built (1.8), the servers:* see "Then (t-007)" above. *The FFI and bindings (t-012, unreleased):* see "Then (t-012)" above. | 2 |
 | t-008 | **Store lifecycle.** Export and import a whole store (reusing Plan G's bundle format); purge a store (delete every row for its id, which is clean because dedup is per store); history retention with sealed epochs exempt. Erasing *part* of a store (one person's data) conflicts with content-addressed, sealed history, so it uses redaction commits plus GC: the commit removes the data, history is rewritten past it, and GC drops what's unreachable (decided 2026-10-29). *As built:* `Repository::export_store` writes every ref in every namespace as a Plan G bundle, with the commits they reach and the objects their trees need, so taints, reminders and epochs go too, on `_control`; the control ref's bookkeeping refs, sessions, the search index and history rollups stay behind. `Repository::import_store` stores what the bundle reader verifies, moves no ref until the whole bundle is read and every ref's commit is there with its whole tree, refuses a ref that already points elsewhere, then rebuilds the taint, reminder and epoch tables from the imported control ref. Retention is Plan B's `gc_sweep` with a `RetentionPolicy`, which keeps sealed epochs' commits; an export of a swept store carries the commits whose trees a sweep took without them (`missing_set` reports them as `pruned`). Purge stays the host's (`ctxone-hub tenant purge`), and partial erasure isn't built. | 3 |
 | t-009 | **Rolling-upgrade schema contract.** Migrations follow expand-then-contract, so two versions of an embedder can share a database during a deploy. At startup, refuse a schema newer than the binary understands. Extends Plan D t-006. *As built:* `asg_schema` stamps two numbers per backend, the schema `version` and `compatible_from`, the oldest version a build must understand to use the database. An expand migration leaves `compatible_from` alone; a contract migration raises it to its own version. A build refuses a database whose `compatible_from` is above its own version, with `StorageError::SchemaTooNew`, before migrating anything, and uses a newer build's database as it is otherwise, so a replica that restarts mid-deploy, or a rolled-back one, still starts. Postgres is at version 9 with `compatible_from` 9: version 9 drops the index on `data -> 'id'` that builds before it walk history through, and without it each step of their walks would read all of the tenant's commits. (Version 7 raised it before: it keeps a row's exact JSON beside its JSONB when it holds U+0000, which JSONB can't, and an older build would read the JSONB's U+FFFD instead.) SQLite gets its first stamp (version 1); its migrations still check for what they add. | 3 |
 
