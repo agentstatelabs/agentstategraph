@@ -66,6 +66,7 @@ fn make_taint(path: &str, name: &str, kind: TaintKind, effect: TaintEffect) -> T
         resolved_proof: None,
         propagate: true,
         metadata: TaintMetadata::new(),
+        namespace: None,
     }
 }
 

@@ -792,6 +792,10 @@ pub struct PolicyEvaluateChangeWithTaintsParams {
     /// Commit confidence for the review-effect gate. Default 1.0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confidence: Option<f64>,
+    /// Namespace the change would be in (default: the server's): its taints
+    /// and the store-wide ones apply (DESIGN.md Plan F t-011).
+    #[serde(default)]
+    pub namespace: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -840,6 +844,10 @@ pub struct TaintApplyParams {
     #[serde(default)]
     pub propagate: Option<bool>,
     pub agent_id: String,
+    /// Namespace the taint is in (default: the server's). A taint applies
+    /// to writes in its namespace (DESIGN.md Plan F t-011).
+    #[serde(default)]
+    pub namespace: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -852,6 +860,10 @@ pub struct TaintRemoveParams {
     #[serde(default)]
     pub proof: Option<String>,
     pub agent_id: String,
+    /// Namespace the taint is in (default: the server's). A taint applies
+    /// to writes in its namespace (DESIGN.md Plan F t-011).
+    #[serde(default)]
+    pub namespace: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -870,6 +882,10 @@ pub struct QuarantineApplyParams {
     #[serde(default)]
     pub propagate: Option<bool>,
     pub agent_id: String,
+    /// Namespace the taint is in (default: the server's). A taint applies
+    /// to writes in its namespace (DESIGN.md Plan F t-011).
+    #[serde(default)]
+    pub namespace: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -895,6 +911,10 @@ pub struct WatchApplyParams {
     #[serde(default)]
     pub propagate: Option<bool>,
     pub agent_id: String,
+    /// Namespace the taint is in (default: the server's). A taint applies
+    /// to writes in its namespace (DESIGN.md Plan F t-011).
+    #[serde(default)]
+    pub namespace: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -906,6 +926,10 @@ pub struct WatchRemoveParams {
     #[serde(default)]
     pub reason: Option<String>,
     pub agent_id: String,
+    /// Namespace the taint is in (default: the server's). A taint applies
+    /// to writes in its namespace (DESIGN.md Plan F t-011).
+    #[serde(default)]
+    pub namespace: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -921,6 +945,10 @@ pub struct ListTaintsParams {
     pub effect: Option<String>,
     #[serde(default)]
     pub include_expired: Option<bool>,
+    /// Namespace to list in (default: the server's): its taints and the
+    /// store-wide ones (DESIGN.md Plan F t-011).
+    #[serde(default)]
+    pub namespace: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -930,6 +958,10 @@ pub struct CheckTaintParams {
     pub agent_id: Option<String>,
     #[serde(default)]
     pub confidence: Option<f64>,
+    /// Namespace the write would be in (default: the server's): its taints
+    /// and the store-wide ones apply (DESIGN.md Plan F t-011).
+    #[serde(default)]
+    pub namespace: Option<String>,
 }
 
 // -- Plan/Task parameter types --
@@ -3687,6 +3719,44 @@ mod tests {
             }))
             .await;
         assert!(!proposed.starts_with("Error"), "{proposed}");
+    }
+
+    /// A taint is in the namespace the tool names, and applies to writes
+    /// there only (DESIGN.md Plan F t-011).
+    #[tokio::test]
+    async fn a_taint_tool_taints_in_the_namespace_it_names() {
+        let (_repo, server) = server_with_teams();
+        let out = server
+            .agentstategraph_taint(params(serde_json::json!({
+                "path": "/apps",
+                "name": "frozen",
+                "effect": "block",
+                "reason": "the import is running",
+                "agent_id": "agent/auditor",
+                "namespace": "team-a",
+            })))
+            .await;
+        assert!(out.contains("\"ok\":true"), "{out}");
+        let write = |namespace: &str| {
+            server.agentstategraph_set(params(serde_json::json!({
+                "path": "/apps/web",
+                "value": 1,
+                "intent_category": "Refine",
+                "intent_description": "write",
+                "namespace": namespace,
+            })))
+        };
+        assert!(write("team-a").await.starts_with("Error [taint_blocked]"));
+        assert!(write("team-b").await.starts_with("Committed"));
+        let listed = |namespace: &str| {
+            server.agentstategraph_list_taints(params(serde_json::json!({
+                "namespace": namespace,
+            })))
+        };
+        let in_a: serde_json::Value = serde_json::from_str(&listed("team-a").await).unwrap();
+        let in_b: serde_json::Value = serde_json::from_str(&listed("team-b").await).unwrap();
+        assert_eq!(in_a["taints"][0]["namespace"], "team-a");
+        assert_eq!(in_b["taints"], serde_json::json!([]));
     }
 
     /// The taint tools act as the agent they name: the taint and its

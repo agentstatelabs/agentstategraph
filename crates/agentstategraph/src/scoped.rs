@@ -1148,8 +1148,10 @@ impl ScopedRepo {
         )
     }
 
-    /// [`Repository::untaint_with_context`]. [`Action::Taint`] at the path,
-    /// with the taint's name as the target's id.
+    /// [`Repository::untaint_with_context`], for a taint of this namespace,
+    /// else a store-wide one. [`Action::Taint`] at the path, with the taint's
+    /// name as the target's id, or [`Action::Admin`] for a store-wide taint,
+    /// which applies in every namespace (DESIGN.md Plan F t-011).
     pub fn untaint(
         &self,
         ref_name: &str,
@@ -1159,7 +1161,7 @@ impl ScopedRepo {
     ) -> Result<(), RepoError> {
         self.change(
             "untaint",
-            Action::Taint,
+            self.resolving(path, taint_name, TaintKind::Taint),
             self.on(ref_name).with_path(path).with_id(taint_name),
             Reach::Redacted,
             None,
@@ -1193,8 +1195,10 @@ impl ScopedRepo {
         )
     }
 
-    /// [`Repository::unquarantine_with_context`]. [`Action::Taint`] at the
-    /// path, with the quarantine's name as the target's id.
+    /// [`Repository::unquarantine_with_context`], for a quarantine of this
+    /// namespace, else a store-wide one. [`Action::Taint`] at the path, with
+    /// the quarantine's name as the target's id, or [`Action::Admin`] for a
+    /// store-wide one.
     pub fn unquarantine(
         &self,
         ref_name: &str,
@@ -1204,7 +1208,7 @@ impl ScopedRepo {
     ) -> Result<(), RepoError> {
         self.change(
             "unquarantine",
-            Action::Taint,
+            self.resolving(path, taint_name, TaintKind::Quarantine),
             self.on(ref_name).with_path(path).with_id(taint_name),
             Reach::Redacted,
             None,
@@ -1243,8 +1247,9 @@ impl ScopedRepo {
         )
     }
 
-    /// [`Repository::unwatch_with_context`]. [`Action::Taint`] at the path,
-    /// with the watch's name as the target's id.
+    /// [`Repository::unwatch_with_context`], for a watch of this namespace,
+    /// else a store-wide one. [`Action::Taint`] at the path, with the watch's
+    /// name as the target's id, or [`Action::Admin`] for a store-wide one.
     pub fn unwatch(
         &self,
         ref_name: &str,
@@ -1254,7 +1259,7 @@ impl ScopedRepo {
     ) -> Result<(), RepoError> {
         self.change(
             "unwatch",
-            Action::Taint,
+            self.resolving(path, watch_name, TaintKind::Watch),
             self.on(ref_name).with_path(path).with_id(watch_name),
             Reach::Redacted,
             None,
@@ -1264,6 +1269,18 @@ impl ScopedRepo {
             },
             |_| None,
         )
+    }
+
+    /// The action resolving the `kind` taint named `name` on `path` is:
+    /// [`Action::Taint`] for this namespace's, [`Action::Admin`] for a
+    /// store-wide one, which applies in every namespace (DESIGN.md Plan F
+    /// t-011). One that isn't there is [`Action::Taint`], and the operation
+    /// reports it missing once allowed.
+    fn resolving(&self, path: &str, name: &str, kind: TaintKind) -> Action {
+        match self.view.taint_to_resolve(path, name, kind) {
+            Ok(Some(taint)) if taint.namespace.is_none() => Action::Admin,
+            _ => Action::Taint,
+        }
     }
 
     /// [`Repository::get_taint`], or `None` for one under an excepted
@@ -1588,6 +1605,7 @@ impl ScopedReminders {
     fn change<T>(
         &self,
         operation: &'static str,
+        action: Action,
         id: &str,
         run: impl FnOnce() -> Result<T, ReminderError>,
     ) -> Result<T, ReminderError> {
@@ -1596,7 +1614,7 @@ impl ScopedReminders {
         let mut failure = None;
         let result = self.scoped.change(
             operation,
-            Action::Reminder,
+            action,
             self.scoped.here().with_id(id),
             Reach::Nothing,
             None,
@@ -1615,21 +1633,77 @@ impl ScopedReminders {
             (Err(refused), None) => Err(refused.into()),
         }
     }
+
+    /// The reminder `id`, if this handle sees it: it's this namespace's or
+    /// store-wide (DESIGN.md Plan F t-011). Another namespace's reads as
+    /// missing.
+    fn visible(&self, id: &str) -> Result<Option<Reminder>, ReminderError> {
+        let namespace = self.scoped.namespace().as_str();
+        Ok(self.store.get(id)?.filter(|r| r.visible_in(namespace)))
+    }
+
+    /// The action changing `existing` is: [`Action::Reminder`] for this
+    /// namespace's, [`Action::Admin`] for a store-wide one, which every
+    /// namespace sees. One that isn't there is [`Action::Reminder`].
+    fn changing(existing: Option<&Reminder>) -> Action {
+        match existing {
+            Some(r) if r.namespace.is_none() => Action::Admin,
+            _ => Action::Reminder,
+        }
+    }
+
+    /// `reminder` as an update of `existing` writes it: in the namespace
+    /// `existing` has, whatever `reminder` says, so an update can't move a
+    /// reminder to another namespace or make it store-wide.
+    fn kept_in(existing: &Reminder, reminder: &Reminder) -> Reminder {
+        Reminder {
+            namespace: existing.namespace.clone(),
+            ..reminder.clone()
+        }
+    }
 }
 
+/// A handle's reminders are its namespace's, and it sees the store-wide ones
+/// too (DESIGN.md Plan F t-011). Another namespace's read as missing.
+/// Changing a store-wide one is [`Action::Admin`].
 impl ReminderStore for ScopedReminders {
+    /// Saves `reminder` in this namespace. One naming another namespace is
+    /// refused: a handle can't make another namespace's reminders, or a
+    /// store-wide one.
     fn save(&self, reminder: &Reminder) -> Result<(), ReminderError> {
-        self.change("reminders.save", &reminder.id, || self.store.save(reminder))
+        let namespace = self.scoped.namespace().as_str();
+        let reminder = match reminder.namespace.as_deref() {
+            None => Reminder {
+                namespace: Some(namespace.to_string()),
+                ..reminder.clone()
+            },
+            Some(ns) if ns == namespace => reminder.clone(),
+            Some(ns) => {
+                return Err(ReminderError::Store(format!(
+                    "a handle's reminders are in its namespace, '{namespace}', not '{ns}'"
+                )));
+            }
+        };
+        self.change("reminders.save", Action::Reminder, &reminder.id, || {
+            self.store.save(&reminder)
+        })
     }
 
     fn get(&self, id: &str) -> Result<Option<Reminder>, ReminderError> {
-        self.read("reminders.get", Some(id), || self.store.get(id))
+        self.read("reminders.get", Some(id), || self.visible(id))
     }
 
     fn update(&self, reminder: &Reminder) -> Result<(), ReminderError> {
-        self.change("reminders.update", &reminder.id, || {
-            self.store.update(reminder)
-        })
+        let existing = self.visible(&reminder.id)?;
+        self.change(
+            "reminders.update",
+            Self::changing(existing.as_ref()),
+            &reminder.id,
+            || match &existing {
+                Some(existing) => self.store.update(&Self::kept_in(existing, reminder)),
+                None => Err(ReminderError::NotFound(reminder.id.clone())),
+            },
+        )
     }
 
     fn update_if_unchanged(
@@ -1637,16 +1711,40 @@ impl ReminderStore for ScopedReminders {
         expected: &Reminder,
         new: &Reminder,
     ) -> Result<bool, ReminderError> {
-        self.change("reminders.update_if_unchanged", &new.id, || {
-            self.store.update_if_unchanged(expected, new)
-        })
+        let existing = self.visible(&new.id)?;
+        self.change(
+            "reminders.update_if_unchanged",
+            Self::changing(existing.as_ref()),
+            &new.id,
+            || match &existing {
+                Some(existing) => self
+                    .store
+                    .update_if_unchanged(expected, &Self::kept_in(existing, new)),
+                None => Err(ReminderError::NotFound(new.id.clone())),
+            },
+        )
     }
 
     fn delete(&self, id: &str) -> Result<bool, ReminderError> {
-        self.change("reminders.delete", id, || self.store.delete(id))
+        let existing = self.visible(id)?;
+        self.change(
+            "reminders.delete",
+            Self::changing(existing.as_ref()),
+            id,
+            || match existing {
+                Some(_) => self.store.delete(id),
+                None => Ok(false),
+            },
+        )
     }
 
+    /// This namespace's reminders and the store-wide ones.
     fn list(&self, filter: &ReminderFilter) -> Result<Vec<Reminder>, ReminderError> {
-        self.read("reminders.list", None, || self.store.list(filter))
+        let namespace = self.scoped.namespace().as_str();
+        self.read("reminders.list", None, || {
+            let mut reminders = self.store.list(filter)?;
+            reminders.retain(|r| r.visible_in(namespace));
+            Ok(reminders)
+        })
     }
 }

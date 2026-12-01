@@ -300,6 +300,21 @@ pub struct Reminder {
     pub executions: Vec<ExecutionRecord>,
     #[serde(default)]
     pub tags: Vec<String>,
+    /// The namespace the reminder is in: a scoped handle there lists and
+    /// changes it (DESIGN.md Plan F t-011). `None` is store-wide: every
+    /// handle lists it. A plain store's reminders are store-wide, as is
+    /// every reminder made before namespaces were recorded. Left out of the
+    /// JSON when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+}
+
+impl Reminder {
+    /// Whether a handle in `namespace` sees the reminder: it's store-wide,
+    /// or it's that namespace's.
+    pub fn visible_in(&self, namespace: &str) -> bool {
+        self.namespace.as_deref().is_none_or(|ns| ns == namespace)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -396,6 +411,7 @@ impl CreateReminder {
             snoozed_until: None,
             executions: Vec::new(),
             tags: self.tags,
+            namespace: None,
         }
     }
 }

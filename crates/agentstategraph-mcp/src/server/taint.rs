@@ -28,7 +28,7 @@ impl AgentStateGraphServer {
             metadata: agentstategraph_taint::TaintMetadata::new(),
             agent_id: p.agent_id.clone(),
         };
-        let repo = match self.handle_as(None, &p.agent_id) {
+        let repo = match self.handle_as(p.namespace.as_deref(), &p.agent_id) {
             Ok(repo) => repo,
             Err(e) => return serde_json::json!({ "error": e }).to_string(),
         };
@@ -44,7 +44,7 @@ impl AgentStateGraphServer {
             proof: p.proof,
             agent_id: p.agent_id.clone(),
         };
-        let repo = match self.handle_as(None, &p.agent_id) {
+        let repo = match self.handle_as(p.namespace.as_deref(), &p.agent_id) {
             Ok(repo) => repo,
             Err(e) => return serde_json::json!({ "error": e }).to_string(),
         };
@@ -64,7 +64,7 @@ impl AgentStateGraphServer {
             propagate: p.propagate.unwrap_or(true),
             agent_id: p.agent_id.clone(),
         };
-        let repo = match self.handle_as(None, &p.agent_id) {
+        let repo = match self.handle_as(p.namespace.as_deref(), &p.agent_id) {
             Ok(repo) => repo,
             Err(e) => return serde_json::json!({ "error": e }).to_string(),
         };
@@ -80,7 +80,7 @@ impl AgentStateGraphServer {
             proof: p.proof,
             agent_id: p.agent_id.clone(),
         };
-        let repo = match self.handle_as(None, &p.agent_id) {
+        let repo = match self.handle_as(p.namespace.as_deref(), &p.agent_id) {
             Ok(repo) => repo,
             Err(e) => return serde_json::json!({ "error": e }).to_string(),
         };
@@ -107,7 +107,7 @@ impl AgentStateGraphServer {
             propagate: p.propagate.unwrap_or(true),
             agent_id: p.agent_id.clone(),
         };
-        let repo = match self.handle_as(None, &p.agent_id) {
+        let repo = match self.handle_as(p.namespace.as_deref(), &p.agent_id) {
             Ok(repo) => repo,
             Err(e) => return serde_json::json!({ "error": e }).to_string(),
         };
@@ -122,7 +122,7 @@ impl AgentStateGraphServer {
             reason: p.reason,
             agent_id: p.agent_id.clone(),
         };
-        let repo = match self.handle_as(None, &p.agent_id) {
+        let repo = match self.handle_as(p.namespace.as_deref(), &p.agent_id) {
             Ok(repo) => repo,
             Err(e) => return serde_json::json!({ "error": e }).to_string(),
         };
@@ -143,7 +143,7 @@ impl AgentStateGraphServer {
             }
             None => None,
         };
-        let repo = match self.handle(None) {
+        let repo = match self.handle(p.namespace.as_deref()) {
             Ok(repo) => repo,
             Err(e) => return serde_json::json!({ "error": e }).to_string(),
         };
@@ -161,7 +161,7 @@ impl AgentStateGraphServer {
     pub(super) fn impl_check_taint(&self, p: CheckTaintParams) -> String {
         let agent_id = p.agent_id.as_deref().unwrap_or("");
         let confidence = p.confidence.unwrap_or(1.0);
-        let repo = match self.handle_as(None, agent_id) {
+        let repo = match self.handle_as(p.namespace.as_deref(), agent_id) {
             Ok(repo) => repo,
             Err(e) => return serde_json::json!({ "error": e }).to_string(),
         };
@@ -195,7 +195,7 @@ impl AgentStateGraphServer {
             .clone()
             .unwrap_or_else(|| proposal.agent_id.clone());
         let confidence = p.confidence.unwrap_or(1.0);
-        let repo = match self.handle_as(None, &agent_id) {
+        let repo = match self.handle_as(p.namespace.as_deref(), &agent_id) {
             Ok(repo) => repo,
             Err(e) => return serde_json::json!({ "error": e }).to_string(),
         };

@@ -751,12 +751,14 @@ impl TaintStore for MemoryStorage {
             .write()
             .map_err(|e| StorageError::Backend(e.to_string()))?;
         // Uniqueness: no other active (unresolved) row for
-        // (path, name, kind).
+        // (namespace, path, name, kind), a store-wide taint counting as a
+        // namespace of its own.
         for existing in list.iter() {
             if existing.resolved_at.is_some() {
                 continue;
             }
-            if existing.path == taint.path
+            if existing.namespace == taint.namespace
+                && existing.path == taint.path
                 && existing.name == taint.name
                 && existing.kind == taint.kind
             {
@@ -1392,6 +1394,7 @@ mod tests {
             resolved_proof: None,
             propagate: true,
             metadata: TaintMetadata::new(),
+            namespace: None,
         }
     }
 

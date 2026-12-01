@@ -784,7 +784,8 @@ or prefix only to a commit its namespace's refs reach, or once reached.
 - **Not done: taints and reminders.** Neither records a namespace, so a
   handle lists every namespace's, and a taint on a path applies in every
   namespace. Filtering them needs a namespace on each record and in the
-  tables (a schema change), so it's its own task, t-011.
+  tables (a schema change), so it's its own task, t-011 (see "Then
+  (t-011)" below).
 
 *Then (t-004): the policy store authorizes.* `PolicyAuthorizer`
 (`agentstategraph-policy`) is an `Authorizer` over a `PolicyStore` and one
@@ -861,6 +862,47 @@ and bindings once a release has the Rust API).
   store. The key rules stay in the handlers (decided 2026-11-30): GC, the
   history report and sync refuse such keys, and `Migrate` needs
   `can_migrate`. The history report and sync use the plain repository.
+
+*Then (t-011): taints and reminders by namespace.* `Taint` and `Reminder`
+gain an optional `namespace`. The tables gain a column (SQLite schema 3,
+Postgres 10), and the control-ref record carries it, left out when unset, so
+a store-wide record's object is what it was. Sync and export carry it with
+the record.
+- **A handle's records are its namespace's.** A taint, quarantine, watch
+  or reminder made through a handle records the handle's namespace. A taint
+  applies to writes in its namespace, and the pre-commit check of a write
+  counts only the taints of the writing namespace and the store-wide ones.
+  A handle lists and reads its namespace's records; another namespace's read
+  as missing, and it can't resolve, change or delete them.
+- **No namespace is store-wide** (decided 2026-12-01). Every record from
+  before t-011 has none, and neither do a plain repository's (decided the
+  same day: plain calls are unchanged). A store-wide taint applies in every
+  namespace, and every handle lists store-wide taints and reminders.
+  Resolving such a taint, or changing or deleting such a reminder, through
+  a handle is `Action::Admin`. A plain repository's handles and the MCP
+  server allow it, and a guarded host decides.
+- **Plain calls.** They make store-wide records and list every namespace's,
+  as before. A plain write, like a handle's, is checked against its
+  namespace's taints and the store-wide ones, so a team's taint doesn't
+  block another namespace's plain writes.
+- **Resolving picks the record made here.** Two namespaces can each have an
+  active taint of a name on a path, and so can the store: the unique index
+  is per `(namespace, path, name, kind)`, a store-wide taint counting as the
+  empty namespace. A handle resolves its namespace's before a store-wide
+  one, and a plain call the store-wide one first.
+- **Reminders.** `ScopedReminders` saves into the handle's namespace and
+  refuses a reminder naming another. An update keeps a reminder's
+  namespace, so it can't be moved to another namespace or made store-wide.
+- **The upgrade is an expand.** The index keeps its name,
+  `idx_taints_unique_active`. An older build recreates its indexes with
+  `IF NOT EXISTS` on every SQLite open, so a new name would let it put the
+  store-wide index back; under the old name it finds the new one and leaves
+  it alone. An older build makes store-wide records, which the index still
+  keeps one of per `(path, name, kind)`. One caveat: an older build's
+  control-ref reconcile rebuilds the tables without the column, so until a
+  newer build reconciles again its namespaced taints apply store-wide.
+- **The MCP taint tools** take an optional `namespace`, like the other
+  tools, since a taint now belongs to one.
 
 - **`ScopedRepo`** exposes the `Repository` operations. Every one of
   them:

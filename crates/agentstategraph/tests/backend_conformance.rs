@@ -1048,6 +1048,7 @@ fn existing_rows_move_into_the_control_ref(f: &Fixture) {
         resolved_proof: None,
         propagate: false,
         metadata: agentstategraph_taint::TaintMetadata::new(),
+        namespace: None,
     };
     store.create_taint(&taint).unwrap();
     let r = reminder("old").into_reminder();

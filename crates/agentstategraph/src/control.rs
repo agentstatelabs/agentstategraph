@@ -663,6 +663,7 @@ mod tests {
             resolved_proof: None,
             propagate: true,
             metadata: TaintMetadata::new(),
+            namespace: None,
         }
     }
 
@@ -690,6 +691,7 @@ mod tests {
             snoozed_until: None,
             executions: vec![],
             tags: vec!["t".into()],
+            namespace: None,
         }
     }
 

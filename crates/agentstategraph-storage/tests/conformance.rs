@@ -329,6 +329,7 @@ fn taint(path: &str, name: &str) -> Taint {
         resolved_proof: None,
         propagate: true,
         metadata: TaintMetadata::new(),
+        namespace: None,
     }
 }
 
@@ -1184,6 +1185,81 @@ fn taints_round_trip(f: &Fixture) {
         .expect("a resolved taint doesn't block a new one on the same path");
 }
 
+/// A taint keeps its namespace, and an active taint is unique per
+/// namespace, a store-wide one counting as a namespace of its own (Plan F
+/// t-011).
+fn taints_by_namespace(f: &Fixture) {
+    let s = f.store();
+    let in_ns = |ns: Option<&str>| Taint {
+        namespace: ns.map(str::to_string),
+        ..taint("/apps", "stale")
+    };
+    let (store_wide, team_a, team_b) = (in_ns(None), in_ns(Some("team-a")), in_ns(Some("team-b")));
+    for t in [&store_wide, &team_a, &team_b] {
+        s.create_taint(t)
+            .expect("one active taint of a name per namespace");
+    }
+    assert!(
+        s.create_taint(&in_ns(Some("team-a"))).is_err(),
+        "a second active one in team-a"
+    );
+    assert!(
+        s.create_taint(&in_ns(None)).is_err(),
+        "a second active store-wide one"
+    );
+    assert_eq!(
+        s.get_taint(&team_a.id)
+            .unwrap()
+            .unwrap()
+            .namespace
+            .as_deref(),
+        Some("team-a")
+    );
+    assert_eq!(
+        s.get_taint(&store_wide.id).unwrap().unwrap().namespace,
+        None
+    );
+    let mut listed: Vec<Option<String>> = s
+        .list_taints(Some("/apps"), None, false)
+        .unwrap()
+        .into_iter()
+        .map(|t| t.namespace)
+        .collect();
+    listed.sort();
+    assert_eq!(
+        listed,
+        [None, Some("team-a".to_string()), Some("team-b".to_string())]
+    );
+    assert_eq!(s.check_taint("/apps/web").unwrap().len(), 3);
+
+    s.resolve_taint(&team_a.id, "agent/reviewer", "fixed", None, Utc::now())
+        .unwrap();
+    s.create_taint(&in_ns(Some("team-a")))
+        .expect("a resolved taint doesn't block a new one in its namespace");
+}
+
+/// A reminder keeps its namespace through a save and an update.
+fn reminders_by_namespace(f: &Fixture) {
+    let s = f.store();
+    let mut r =
+        CreateReminder::new("check", "look at it", Utc::now(), "agent/conformance").into_reminder();
+    r.namespace = Some("team-a".to_string());
+    s.save(&r).unwrap();
+    let back = s.get(&r.id).unwrap().unwrap();
+    assert_eq!(back.namespace.as_deref(), Some("team-a"));
+    let mut edited = back.clone();
+    edited.title = "checked".to_string();
+    assert!(s.update_if_unchanged(&back, &edited).unwrap());
+    assert_eq!(
+        s.get(&r.id).unwrap().unwrap().namespace.as_deref(),
+        Some("team-a")
+    );
+    let plain =
+        CreateReminder::new("plain", "store-wide", Utc::now(), "agent/conformance").into_reminder();
+    s.save(&plain).unwrap();
+    assert_eq!(s.get(&plain.id).unwrap().unwrap().namespace, None);
+}
+
 fn reminders_round_trip_and_cas(f: &Fixture) {
     let s = f.store();
     let r =
@@ -1916,8 +1992,18 @@ fn taints() {
 }
 
 #[test]
+fn taints_namespace() {
+    run("taints_by_namespace", taints_by_namespace);
+}
+
+#[test]
 fn reminders() {
     run("reminders_round_trip_and_cas", reminders_round_trip_and_cas);
+}
+
+#[test]
+fn reminders_namespace() {
+    run("reminders_by_namespace", reminders_by_namespace);
 }
 
 #[test]

@@ -17,7 +17,7 @@ A store keeps one pool of objects and commits, shared by every namespace. Conten
 
 - **Commit ids reach across namespaces** through a plain `Repository`. Anywhere a ref is accepted, a commit id or id prefix also works, and it resolves over every commit in the store. A caller who can name another namespace's commit can read that state. A per-caller handle (`Repository::scoped`) resolves ids only to its own namespace's commits, unless its authorizer allows reading across namespaces.
 - **The MCP server trusts its client.** Its tools take a per-call `namespace`, so an MCP client can work in any namespace.
-- **Some operations cover the whole store:** GC (dry run, sweep, vacuum), the history report, sessions, taints and reminders.
+- **Some operations cover the whole store:** GC (dry run, sweep, vacuum), the history report and sessions. A taint or reminder made through a scoped handle is its namespace's; one made by a plain call is store-wide, and a store-wide taint applies in every namespace.
 
 ## Confining a client to one namespace
 
