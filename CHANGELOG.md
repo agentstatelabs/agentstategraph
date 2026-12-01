@@ -7,6 +7,10 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [v1.8.0] — 2026-12-01
+
+One repository can now serve many callers (DESIGN.md Plan F). `ScopedRepo` is one caller's handle: it acts in the caller's namespace and records the caller on every commit. `GuardedRepository` sends every handle's call through an authorizer and an audit sink, and `PolicyAuthorizer` decides from the policy store, with Cedar evaluated in-process. The MCP and HTTP servers act through a handle per call. Postgres history walks and lookups by key no longer depend on the table's statistics. Postgres schema version 9 is a contract migration: builds up to 1.7.0 refuse a database this release has upgraded.
+
 ### Added
 - **`Repository::scoped(context)` returns a `ScopedRepo`, one caller's handle on a shared repository** (DESIGN.md Plan F t-001). A host serving many users and agents from one process builds a `CallContext` from what it has verified, and makes a handle per call or per caller. The handle is cheap, and shares the repository's storage and speculations.
   - **Where it acts.** A handle works in the context's namespace. Without one, it uses the session's namespace when the session has one, else the repository's configured namespace. Its commits join the context's session and epoch. The repository's active session and epoch, set with `set_active_session` and `set_active_epoch`, are now only the default for plain calls: no scoped call sees them. Two callers' handles don't affect each other's reads, writes or speculations.

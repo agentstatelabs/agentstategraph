@@ -19,7 +19,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "agentstategraph"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "agentstategraph-core",
  "agentstategraph-reminders",
@@ -40,7 +40,7 @@ dependencies = [
 
 [[package]]
 name = "agentstategraph-core"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -52,7 +52,7 @@ dependencies = [
 
 [[package]]
 name = "agentstategraph-ffi"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "agentstategraph",
  "agentstategraph-core",
@@ -72,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "agentstategraph-mcp"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "agentstategraph",
  "agentstategraph-core",
@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "agentstategraph-migrate"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "agentstategraph",
  "agentstategraph-core",
@@ -130,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "agentstategraph-napi"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "agentstategraph",
  "agentstategraph-core",
@@ -153,7 +153,7 @@ dependencies = [
 
 [[package]]
 name = "agentstategraph-policy"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "agentstategraph",
  "agentstategraph-core",
@@ -172,7 +172,7 @@ dependencies = [
 
 [[package]]
 name = "agentstategraph-policy-cedar"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "agentstategraph",
  "agentstategraph-core",
@@ -187,7 +187,7 @@ dependencies = [
 
 [[package]]
 name = "agentstategraph-policy-rego"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "agentstategraph-policy",
  "serde_json",
@@ -197,7 +197,7 @@ dependencies = [
 
 [[package]]
 name = "agentstategraph-policy-sign"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "agentstategraph-policy",
  "chrono",
@@ -213,7 +213,7 @@ dependencies = [
 
 [[package]]
 name = "agentstategraph-policy-wasm"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "agentstategraph-policy",
  "serde_json",
@@ -224,7 +224,7 @@ dependencies = [
 
 [[package]]
 name = "agentstategraph-python"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "agentstategraph",
  "agentstategraph-core",
@@ -242,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "agentstategraph-reminders"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "agentstategraph-core",
  "chrono",
@@ -254,7 +254,7 @@ dependencies = [
 
 [[package]]
 name = "agentstategraph-storage"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "agentstategraph-core",
  "agentstategraph-reminders",
@@ -280,7 +280,7 @@ dependencies = [
 
 [[package]]
 name = "agentstategraph-sync-http"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "agentstategraph",
  "agentstategraph-core",
@@ -298,7 +298,7 @@ dependencies = [
 
 [[package]]
 name = "agentstategraph-taint"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "agentstategraph-core",
  "chrono",
@@ -310,7 +310,7 @@ dependencies = [
 
 [[package]]
 name = "agentstategraph-tasks"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "agentstategraph",
  "agentstategraph-core",
@@ -326,7 +326,7 @@ dependencies = [
 
 [[package]]
 name = "agentstategraph-wasm"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "agentstategraph",
  "agentstategraph-core",

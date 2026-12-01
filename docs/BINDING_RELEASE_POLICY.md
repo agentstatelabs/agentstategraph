@@ -125,6 +125,16 @@ Setting a device from Python, TypeScript, WASM, Go or .NET writes, from the MCP 
 
 1.7.0 was reviewed in its `release-prep` commit (`v1.6.0..v1.7.0`). Nothing under `crates/agentstategraph-ffi`, `crates/agentstategraph-wasm`, `crates/agentstategraph-mcp` or `bindings/` changed apart from the version strings, so the C ABI keeps its 45 operations and the headers are unchanged. The one change is Rust-only (agentstategraph!128): the taint family and epoch create, seal and archive gain `*_with_context` variants, and `ContextReminderStore` is a `ReminderStore` that commits as one caller, so those commits can carry a device. The methods the bindings call are unchanged and commit as before: a taint as its params' agent, an epoch or reminder write as `system`, with no device. No capability changes status. Locally, the TypeScript suite passes 42 of 42 and the Python suite 47, with 1 skipped (policy verify). Swift's suite runs in GitHub CI.
 
+1.8.0 was reviewed in its `release-prep` commit (`v1.7.0..v1.8.0`). Nothing under `crates/agentstategraph-ffi`, `crates/agentstategraph-wasm` or `bindings/` changed apart from the version strings, so the C ABI keeps its 45 operations and the headers are unchanged. Plan F's handles (`ScopedRepo`, `GuardedRepository`, `Authorizer`, `AuditSink`, `PolicyAuthorizer`) are Rust-only for now. The bindings still offer `fork_namespace`, and exposing `scoped` to them is a later task. What a binding sees through a plain `Repository` is unchanged:
+
+- Plain calls still use the repository's active session, epoch and namespace, and a `fork_namespace` fork still gets its own speculations.
+- A plain repository's speculations have no owner, so the `spec.*` operations and every binding's speculation calls see the same speculations as before, under the same limit.
+- `RepoError::Denied`, `AuditFailed` and `InvalidContext` come only from a handle, and `/policies` is closed only to handles, so the bindings' writes and policy calls work as before.
+- SQLite schema version 2 adds the namespace commit index's two tables. It's an expand migration, so an older binding still opens a store this release has opened. Each ref move asks whether its namespace's set is built. No binding builds one, so that one lookup is the only extra work.
+- No binding links `agentstategraph-policy-cedar`, so its move to in-process Cedar doesn't reach them, and no binding opens a Postgres store.
+
+The MCP server, which isn't a binding in the matrix, now acts through a handle per call. The CHANGELOG lists what changes for its clients. No capability changes status. `cargo check -p agentstategraph-wasm --target wasm32-unknown-unknown` passes. Locally, the TypeScript suite passes 42 of 42 and the Python suite 47, with 1 skipped (policy verify). The .NET suite runs in CI's `dotnet` job and Swift's in GitHub CI.
+
 ## Earlier audit — 1.2.5 (retrospective)
 
 `reviewed_core_version` moved to 1.2.5 on 2026-09-29 in the release-prep commit
