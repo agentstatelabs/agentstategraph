@@ -58,6 +58,8 @@ curl "http://localhost:3001/api/blame/main?path=/cluster/name"
 curl "http://localhost:3001/api/state/main/search?query=mesh"
 ```
 
+With `--auth`, each request acts as its API key: the key's id is the principal its commits record, the key's `commit_agent_id` (else the request's `agent` field) is the agent, and a key with a `namespace_id` works only in that namespace. See [Namespaces](/guides/namespaces/#confining-a-client-to-one-namespace).
+
 ### Logs, health and metrics
 
 The server logs to stderr. In HTTP mode it logs each request at `info`. Fields use [OpenTelemetry's names](https://opentelemetry.io/docs/specs/semconv/http/):
@@ -101,8 +103,8 @@ Branch on the code; the message is for people and may change. Quote the trace id
 |---|---|
 | `404` | `branch_not_found`, `ref_not_found`, `commit_not_found`, `namespace_not_found`, `object_not_found`, `path_not_found`, `speculation_not_found`, `key_not_found` |
 | `409` | `write_conflict`, `merge_conflict`, `merge_would_delete`, `branch_already_exists`, `namespace_already_exists`, `ref_already_exists`, `epoch_sealed`, `session_ended` |
-| `400` | `invalid_request`, `invalid_operation`, `invalid_json`, `ambiguous_commit_prefix`, `type_mismatch`, `not_a_container`, `index_out_of_bounds` |
-| `403` | `reserved_path`, `commit_ref_not_allowed`, `key_bound_to_namespace`, `cross_namespace_denied`, `taint_blocked` |
+| `400` | `invalid_request`, `invalid_operation`, `invalid_json`, `ambiguous_commit_prefix`, `invalid_context`, `type_mismatch`, `not_a_container`, `index_out_of_bounds` |
+| `403` | `reserved_path`, `commit_ref_not_allowed`, `key_bound_to_namespace`, `cross_namespace_denied`, `denied`, `taint_blocked` |
 | `429` | `too_many_speculations` |
 | `503` | `not_initialized` |
 | `500` | `storage_error`, `serialization_error`, `integrity_violation`, `key_store_failed`, `internal` |
@@ -203,6 +205,8 @@ Each commit records the trace it was made in, shown as `trace_id` and `span_id` 
 ## Available Tools (83)
 
 The most-used tools are listed below by category. See the full [MCP Tools Reference](/reference/mcp-tools/) for every tool with parameters and example payloads.
+
+Each call acts in the `namespace` it names, else the active session's, else the server's, and joins the active session and epoch. A call naming a namespace other than the active session's is refused (`invalid_context`). Calls act as `mcp-agent`; the taint tools act as the `agent_id` they're given. The write tools can't change `/policies`, which only the policy tools write.
 
 ### State Operations
 

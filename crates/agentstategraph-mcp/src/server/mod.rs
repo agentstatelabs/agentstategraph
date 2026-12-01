@@ -15,7 +15,7 @@ use serde::Deserialize;
 
 use agentstategraph::session::CreateSessionParams;
 use agentstategraph::speculation::SpecHandle;
-use agentstategraph::{CommitOptions, Repository, RetentionPolicy};
+use agentstategraph::{CallContext, CommitOptions, Repository, RetentionPolicy, ScopedRepo};
 use agentstategraph_core::{DiffOp, IntentCategory, Namespace, QueryFilters, ToolCall};
 use agentstategraph_policy::{
     ChangeProposal, Decision, ExternalEvaluator, ExternalEvaluatorRegistry, PolicyStore,
@@ -44,6 +44,9 @@ pub(crate) fn tool_error<E: std::fmt::Display + 'static>(e: &E) -> String {
     }
 }
 
+/// The agent the server's tool calls act as, unless a tool names one.
+const MCP_AGENT: &str = "mcp-agent";
+
 /// Threshold above which a change is tagged `large` in token inference.
 pub const LARGE_CHANGE_THRESHOLD: usize = 50;
 
@@ -51,12 +54,11 @@ pub const LARGE_CHANGE_THRESHOLD: usize = 50;
 #[derive(Clone)]
 pub struct AgentStateGraphServer {
     repo: Arc<Repository>,
-    /// The forked repository holding each speculation made in another
-    /// namespace, by handle id, until it is committed or discarded. A fork
-    /// has its own speculations, so dropping it at the end of the tool call
-    /// would drop the speculation with it. Shared by clones of the server,
-    /// as the server's own repository is.
-    spec_repos: Arc<std::sync::Mutex<std::collections::HashMap<u64, Arc<Repository>>>>,
+    /// The namespace each speculation was made in, by handle id, until it
+    /// is committed or discarded. The calls that take a handle don't name a
+    /// namespace, and a speculation is reachable only from its own. Shared
+    /// by clones of the server, as the server's own repository is.
+    spec_namespaces: Arc<std::sync::Mutex<std::collections::HashMap<u64, String>>>,
     tasks: Arc<TaskStore>,
     policies: Arc<PolicyStore>,
     /// Fail-safe translation for `Decision::NoPolicyMatch`. "deny" (default)
@@ -1134,7 +1136,7 @@ impl AgentStateGraphServer {
         let reminders = Arc::new(ReminderManager::new(repo.clone()));
         Self {
             repo,
-            spec_repos: Default::default(),
+            spec_namespaces: Default::default(),
             tasks,
             policies,
             reminders,
@@ -1277,35 +1279,53 @@ impl AgentStateGraphServer {
         &self.repo
     }
 
-    /// Resolve an optional namespace string into a forked Repository.
-    /// Returns `Ok(Some(forked))` when a namespace was given and is valid,
-    /// `Ok(None)` when no namespace was given (caller should use `&self.repo`),
-    /// or `Err(message)` when the namespace string is invalid.
-    fn ns_repo(&self, namespace: Option<&str>) -> Result<Option<Repository>, String> {
-        match namespace {
-            Some(ns_str) => {
-                let ns = Namespace::new(ns_str)
-                    .map_err(|e| format!("Invalid namespace '{}': {}", ns_str, e))?;
-                Ok(Some(self.repo.fork_namespace(ns)))
-            }
-            None => Ok(None),
-        }
+    /// The handle a tool call acts through (DESIGN.md Plan F t-007): a
+    /// [`ScopedRepo`] for the server's agent, in `namespace` when the call
+    /// names one. `Err` is the tool's error text.
+    fn handle(&self, namespace: Option<&str>) -> Result<ScopedRepo, String> {
+        self.handle_as(namespace, MCP_AGENT)
     }
 
-    /// The repository holding speculation `handle_id`: the namespace fork it
-    /// was made in, or the server's own repository.
-    fn spec_repo(&self, handle_id: u64) -> Arc<Repository> {
-        self.spec_repos
+    /// [`Self::handle`], acting as `agent`: the tools that name the agent
+    /// they act for (taints, quarantines, watches, taint checks) pass it.
+    ///
+    /// The handle works in `namespace`, else the active session's, else the
+    /// server's, and joins the server's active session and epoch
+    /// (`agentstategraph_enter_session`, `agentstategraph_enter_epoch`). A
+    /// namespace other than the active session's is refused. The principal
+    /// is the agent: the server has no other identity to give it.
+    fn handle_as(&self, namespace: Option<&str>, agent: &str) -> Result<ScopedRepo, String> {
+        let mut context = CallContext::new(agent);
+        if let Some(name) = namespace {
+            let ns = Namespace::new(name)
+                .map_err(|e| tool_error(&format!("Invalid namespace '{name}': {e}")))?;
+            context = context.with_namespace(ns);
+        }
+        if let Some(session) = self.repo.active_session().map_err(|e| tool_error(&e))? {
+            context = context.with_session(session);
+        }
+        if let Some(epoch) = self.repo.active_epoch().map_err(|e| tool_error(&e))? {
+            context = context.with_epoch(epoch);
+        }
+        self.repo.scoped(context).map_err(|e| tool_error(&e))
+    }
+
+    /// The handle for speculation `handle_id`: in the namespace it was made
+    /// in. A speculation belongs to its principal and namespace, so a call
+    /// in another namespace wouldn't find it.
+    fn spec_handle(&self, handle_id: u64) -> Result<ScopedRepo, String> {
+        let namespace = self
+            .spec_namespaces
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&handle_id)
-            .cloned()
-            .unwrap_or_else(|| Arc::clone(&self.repo))
+            .cloned();
+        self.handle(namespace.as_deref())
     }
 
-    /// Forget the fork holding a speculation that no longer exists.
+    /// Forget the namespace of a speculation that no longer exists.
     fn forget_spec(&self, handle_id: u64) {
-        self.spec_repos
+        self.spec_namespaces
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&handle_id);
@@ -1316,11 +1336,10 @@ impl AgentStateGraphServer {
     )]
     async fn agentstategraph_get(&self, params: Parameters<GetParams>) -> String {
         let p = params.0;
-        let forked = match self.ns_repo(p.namespace.as_deref()) {
-            Ok(r) => r,
-            Err(e) => return crate::server::tool_error(&e),
+        let repo = match self.handle(p.namespace.as_deref()) {
+            Ok(repo) => repo,
+            Err(e) => return e,
         };
-        let repo = forked.as_ref().unwrap_or(&self.repo);
         match repo.get_json(&p.r#ref, &p.path) {
             Ok(value) => {
                 serde_json::to_string_pretty(&value).unwrap_or_else(|_| "null".to_string())
@@ -1334,11 +1353,10 @@ impl AgentStateGraphServer {
     )]
     async fn agentstategraph_set(&self, params: Parameters<SetParams>) -> String {
         let p = params.0;
-        let forked = match self.ns_repo(p.namespace.as_deref()) {
-            Ok(r) => r,
-            Err(e) => return crate::server::tool_error(&e),
+        let repo = match self.handle(p.namespace.as_deref()) {
+            Ok(repo) => repo,
+            Err(e) => return e,
         };
-        let repo = forked.as_ref().unwrap_or(&self.repo);
         let category = parse_category(&p.intent_category);
         let mut opts = CommitOptions::new("mcp-agent", category, &p.intent_description);
         if let Some(r) = p.reasoning {
@@ -1364,11 +1382,10 @@ impl AgentStateGraphServer {
     #[tool(description = "Remove a value from state, creating a new commit.")]
     async fn agentstategraph_delete(&self, params: Parameters<DeleteParams>) -> String {
         let p = params.0;
-        let forked = match self.ns_repo(p.namespace.as_deref()) {
-            Ok(r) => r,
-            Err(e) => return crate::server::tool_error(&e),
+        let repo = match self.handle(p.namespace.as_deref()) {
+            Ok(repo) => repo,
+            Err(e) => return e,
         };
-        let repo = forked.as_ref().unwrap_or(&self.repo);
         let category = parse_category(&p.intent_category);
         let opts = CommitOptions::new("mcp-agent", category, &p.intent_description);
         match repo.delete(&p.r#ref, &p.path, opts) {
@@ -1382,11 +1399,10 @@ impl AgentStateGraphServer {
     )]
     async fn agentstategraph_branch(&self, params: Parameters<BranchParams>) -> String {
         let p = params.0;
-        let forked = match self.ns_repo(p.namespace.as_deref()) {
-            Ok(r) => r,
-            Err(e) => return crate::server::tool_error(&e),
+        let repo = match self.handle(p.namespace.as_deref()) {
+            Ok(repo) => repo,
+            Err(e) => return e,
         };
-        let repo = forked.as_ref().unwrap_or(&self.repo);
         match repo.branch(&p.name, &p.from) {
             Ok(id) => format!("Branch '{}' created at {}", p.name, id.short()),
             Err(e) => crate::server::tool_error(&e),
@@ -1399,11 +1415,10 @@ impl AgentStateGraphServer {
         params: Parameters<ListBranchesParams>,
     ) -> String {
         let p = params.0;
-        let forked = match self.ns_repo(p.namespace.as_deref()) {
-            Ok(r) => r,
-            Err(e) => return crate::server::tool_error(&e),
+        let repo = match self.handle(p.namespace.as_deref()) {
+            Ok(repo) => repo,
+            Err(e) => return e,
         };
-        let repo = forked.as_ref().unwrap_or(&self.repo);
         match repo.list_branches(p.prefix.as_deref()) {
             Ok(branches) => {
                 let lines: Vec<String> = branches
@@ -1423,7 +1438,11 @@ impl AgentStateGraphServer {
         &self,
         params: Parameters<CreateNamespaceParams>,
     ) -> String {
-        match self.repo.create_namespace(&params.0.name) {
+        let repo = match self.handle(None) {
+            Ok(repo) => repo,
+            Err(e) => return e,
+        };
+        match repo.create_namespace(&params.0.name) {
             Ok(()) => format!("Namespace '{}' ready.", params.0.name),
             Err(e) => crate::server::tool_error(&e),
         }
@@ -1431,7 +1450,11 @@ impl AgentStateGraphServer {
 
     #[tool(description = "List all namespaces known to this repository.")]
     async fn agentstategraph_list_namespaces(&self) -> String {
-        match self.repo.list_namespaces() {
+        let repo = match self.handle(None) {
+            Ok(repo) => repo,
+            Err(e) => return e,
+        };
+        match repo.list_namespaces() {
             Ok(namespaces) => {
                 if namespaces.is_empty() {
                     "No namespaces found.".to_string()
@@ -1451,7 +1474,11 @@ impl AgentStateGraphServer {
         &self,
         params: Parameters<DeleteNamespaceParams>,
     ) -> String {
-        match self.repo.delete_namespace(&params.0.name) {
+        let repo = match self.handle(None) {
+            Ok(repo) => repo,
+            Err(e) => return e,
+        };
+        match repo.delete_namespace(&params.0.name) {
             Ok(true) => format!("Namespace '{}' deleted.", params.0.name),
             Ok(false) => format!("Namespace '{}' not found.", params.0.name),
             Err(e) => crate::server::tool_error(&e),
@@ -1497,11 +1524,10 @@ impl AgentStateGraphServer {
     )]
     async fn agentstategraph_merge(&self, params: Parameters<MergeParams>) -> String {
         let p = params.0;
-        let forked = match self.ns_repo(p.namespace.as_deref()) {
-            Ok(r) => r,
-            Err(e) => return crate::server::tool_error(&e),
+        let repo = match self.handle(p.namespace.as_deref()) {
+            Ok(repo) => repo,
+            Err(e) => return e,
         };
-        let repo = forked.as_ref().unwrap_or(&self.repo);
         let mut opts =
             CommitOptions::new("mcp-agent", IntentCategory::Merge, &p.intent_description);
         if let Some(r) = p.reasoning {
@@ -1525,11 +1551,10 @@ impl AgentStateGraphServer {
     )]
     async fn agentstategraph_log(&self, params: Parameters<LogParams>) -> String {
         let p = params.0;
-        let forked = match self.ns_repo(p.namespace.as_deref()) {
-            Ok(r) => r,
-            Err(e) => return crate::server::tool_error(&e),
+        let repo = match self.handle(p.namespace.as_deref()) {
+            Ok(repo) => repo,
+            Err(e) => return e,
         };
-        let repo = forked.as_ref().unwrap_or(&self.repo);
         match repo.log(&p.r#ref, p.limit) {
             Ok(commits) => {
                 let entries: Vec<serde_json::Value> = commits
@@ -1549,7 +1574,7 @@ impl AgentStateGraphServer {
                             "parents": c.parents.len(),
                             "timestamp": c.timestamp.to_rfc3339(),
                         });
-                        crate::http::with_commit_trace(repo, &c.id, entry)
+                        crate::http::with_commit_trace(&repo, &c.id, entry)
                     })
                     .collect();
                 serde_json::to_string_pretty(&entries).unwrap_or_default()
@@ -1563,11 +1588,10 @@ impl AgentStateGraphServer {
     )]
     async fn agentstategraph_diff(&self, params: Parameters<DiffParams>) -> String {
         let p = params.0;
-        let forked = match self.ns_repo(p.namespace.as_deref()) {
-            Ok(r) => r,
-            Err(e) => return crate::server::tool_error(&e),
+        let repo = match self.handle(p.namespace.as_deref()) {
+            Ok(repo) => repo,
+            Err(e) => return e,
         };
-        let repo = forked.as_ref().unwrap_or(&self.repo);
         match repo.diff(&p.ref_a, &p.ref_b) {
             Ok(ops) if ops.is_empty() => "No differences.".to_string(),
             Ok(ops) => {
@@ -1586,19 +1610,16 @@ impl AgentStateGraphServer {
     )]
     async fn agentstategraph_speculate(&self, params: Parameters<SpeculateParams>) -> String {
         let p = params.0;
-        let repo = match self.ns_repo(p.namespace.as_deref()) {
-            Ok(Some(forked)) => Arc::new(forked),
-            Ok(None) => Arc::clone(&self.repo),
-            Err(e) => return crate::server::tool_error(&e),
+        let repo = match self.handle(p.namespace.as_deref()) {
+            Ok(repo) => repo,
+            Err(e) => return e,
         };
         match repo.speculate(&p.from, p.label.clone()) {
             Ok(handle) => {
-                if !Arc::ptr_eq(&repo, &self.repo) {
-                    self.spec_repos
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(handle.id(), repo);
-                }
+                self.spec_namespaces
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(handle.id(), repo.namespace().as_str().to_string());
                 format!(
                     "Speculation created: handle_id={} (from '{}', label: {:?})",
                     handle.id(),
@@ -1616,7 +1637,10 @@ impl AgentStateGraphServer {
     async fn agentstategraph_spec_modify(&self, params: Parameters<SpecModifyParams>) -> String {
         let p = params.0;
         let handle = SpecHandle::from_id(p.handle_id);
-        let repo = self.spec_repo(p.handle_id);
+        let repo = match self.spec_handle(p.handle_id) {
+            Ok(repo) => repo,
+            Err(e) => return e,
+        };
 
         for op in &p.operations {
             match op.op.as_str() {
@@ -1655,10 +1679,11 @@ impl AgentStateGraphServer {
         // call can cover speculations from different namespaces.
         let mut entries = Vec::with_capacity(p.handle_ids.len());
         for &id in &p.handle_ids {
-            let comparison = match self
-                .spec_repo(id)
-                .compare_speculations(&[SpecHandle::from_id(id)])
-            {
+            let repo = match self.spec_handle(id) {
+                Ok(repo) => repo,
+                Err(e) => return e,
+            };
+            let comparison = match repo.compare_speculations(&[SpecHandle::from_id(id)]) {
                 Ok(comparison) => comparison,
                 Err(e) => return crate::server::tool_error(&e),
             };
@@ -1689,10 +1714,10 @@ impl AgentStateGraphServer {
     ) -> Result<String, String> {
         let p = params.0;
         let handle = SpecHandle::from_id(p.handle_id);
-        let repo = self.spec_repo(p.handle_id);
+        let repo = self.spec_handle(p.handle_id)?;
 
         // Infer the ChangeProposal from the live speculation diff.
-        let tokens = match infer_change_tokens(&repo, handle) {
+        let tokens = match speculation_tokens(&repo, handle) {
             Ok(t) => t,
             Err(e) => return Err(crate::server::tool_error(&e)),
         };
@@ -1778,7 +1803,11 @@ impl AgentStateGraphServer {
     async fn agentstategraph_discard(&self, params: Parameters<DiscardParams>) -> String {
         let p = params.0;
         let handle = SpecHandle::from_id(p.handle_id);
-        match self.spec_repo(p.handle_id).discard_speculation(handle) {
+        let repo = match self.spec_handle(p.handle_id) {
+            Ok(repo) => repo,
+            Err(e) => return e,
+        };
+        match repo.discard_speculation(handle) {
             Ok(()) => {
                 self.forget_spec(p.handle_id);
                 format!("Speculation {} discarded", p.handle_id)
@@ -1794,11 +1823,10 @@ impl AgentStateGraphServer {
     )]
     async fn agentstategraph_query(&self, params: Parameters<QueryParams>) -> String {
         let p = params.0;
-        let forked = match self.ns_repo(p.namespace.as_deref()) {
-            Ok(r) => r,
-            Err(e) => return crate::server::tool_error(&e),
+        let repo = match self.handle(p.namespace.as_deref()) {
+            Ok(repo) => repo,
+            Err(e) => return e,
         };
-        let repo = forked.as_ref().unwrap_or(&self.repo);
         let filters = QueryFilters {
             agent_id: p.agent_id,
             intent_category: p.intent_category,
@@ -1843,11 +1871,10 @@ impl AgentStateGraphServer {
     )]
     async fn agentstategraph_blame(&self, params: Parameters<BlameParams>) -> String {
         let p = params.0;
-        let forked = match self.ns_repo(p.namespace.as_deref()) {
-            Ok(r) => r,
-            Err(e) => return crate::server::tool_error(&e),
+        let repo = match self.handle(p.namespace.as_deref()) {
+            Ok(repo) => repo,
+            Err(e) => return e,
         };
-        let repo = forked.as_ref().unwrap_or(&self.repo);
         let ref_name = p.r#ref.unwrap_or_else(|| "main".to_string());
         match repo.blame_with_trace(&ref_name, &p.path) {
             Ok((entry, trace)) => {
@@ -1869,10 +1896,11 @@ impl AgentStateGraphServer {
     )]
     async fn agentstategraph_create_epoch(&self, params: Parameters<CreateEpochParams>) -> String {
         let p = params.0;
-        match self
-            .repo
-            .create_epoch(&p.id, &p.description, p.root_intents)
-        {
+        let repo = match self.handle(None) {
+            Ok(repo) => repo,
+            Err(e) => return e,
+        };
+        match repo.create_epoch(&p.id, &p.description, p.root_intents) {
             Ok(epoch) => format!("Epoch '{}' created (status: {:?})", epoch.id, epoch.status),
             Err(e) => crate::server::tool_error(&e),
         }
@@ -1883,7 +1911,11 @@ impl AgentStateGraphServer {
     )]
     async fn agentstategraph_seal_epoch(&self, params: Parameters<SealEpochParams>) -> String {
         let p = params.0;
-        match self.repo.seal_epoch(&p.id, &p.summary) {
+        let repo = match self.handle(None) {
+            Ok(repo) => repo,
+            Err(e) => return e,
+        };
+        match repo.seal_epoch(&p.id, &p.summary) {
             Ok(()) => format!("Epoch '{}' sealed", p.id),
             Err(e) => crate::server::tool_error(&e),
         }
@@ -1897,7 +1929,11 @@ impl AgentStateGraphServer {
         params: Parameters<ArchiveEpochParams>,
     ) -> String {
         let p = params.0;
-        match self.repo.archive_epoch(&p.id) {
+        let repo = match self.handle(None) {
+            Ok(repo) => repo,
+            Err(e) => return e,
+        };
+        match repo.archive_epoch(&p.id) {
             Ok(()) => format!("Epoch '{}' archived", p.id),
             Err(e) => crate::server::tool_error(&e),
         }
@@ -1908,7 +1944,11 @@ impl AgentStateGraphServer {
     )]
     async fn agentstategraph_export_epoch(&self, params: Parameters<ExportEpochParams>) -> String {
         let p = params.0;
-        match self.repo.export_epoch(&p.id) {
+        let repo = match self.handle(None) {
+            Ok(repo) => repo,
+            Err(e) => return e,
+        };
+        match repo.export_epoch(&p.id) {
             Ok(bundle) => bundle.to_string(),
             Err(e) => crate::server::tool_error(&e),
         }
@@ -1920,7 +1960,11 @@ impl AgentStateGraphServer {
     async fn agentstategraph_enter_epoch(&self, params: Parameters<EnterEpochParams>) -> String {
         let p = params.0;
         // Validate: epoch exists and is not sealed.
-        let epoch = match self.repo.get_epoch(&p.epoch_id) {
+        let repo = match self.handle(None) {
+            Ok(repo) => repo,
+            Err(e) => return e,
+        };
+        let epoch = match repo.get_epoch(&p.epoch_id) {
             Ok(e) => e,
             Err(e) => return crate::server::tool_error(&e),
         };
@@ -2009,7 +2053,11 @@ impl AgentStateGraphServer {
 
     #[tool(description = "List all epochs with their status, dates, and commit counts.")]
     async fn agentstategraph_list_epochs(&self) -> String {
-        match self.repo.list_epochs() {
+        let repo = match self.handle(None) {
+            Ok(repo) => repo,
+            Err(e) => return e,
+        };
+        match repo.list_epochs() {
             Ok(entries) => {
                 let json: Vec<serde_json::Value> = entries
                     .iter()
@@ -2112,11 +2160,10 @@ impl AgentStateGraphServer {
     )]
     async fn agentstategraph_list_paths(&self, params: Parameters<ListPathsParams>) -> String {
         let p = params.0;
-        let forked = match self.ns_repo(p.namespace.as_deref()) {
-            Ok(r) => r,
-            Err(e) => return crate::server::tool_error(&e),
+        let repo = match self.handle(p.namespace.as_deref()) {
+            Ok(repo) => repo,
+            Err(e) => return e,
         };
-        let repo = forked.as_ref().unwrap_or(&self.repo);
         match repo.list_paths(&p.r#ref, &p.prefix, p.max_depth) {
             Ok(paths) => format!("{} paths:\n{}", paths.len(), paths.join("\n")),
             Err(e) => crate::server::tool_error(&e),
@@ -2128,11 +2175,10 @@ impl AgentStateGraphServer {
     )]
     async fn agentstategraph_get_tree(&self, params: Parameters<GetTreeParams>) -> String {
         let p = params.0;
-        let forked = match self.ns_repo(p.namespace.as_deref()) {
-            Ok(r) => r,
-            Err(e) => return crate::server::tool_error(&e),
+        let repo = match self.handle(p.namespace.as_deref()) {
+            Ok(repo) => repo,
+            Err(e) => return e,
         };
-        let repo = forked.as_ref().unwrap_or(&self.repo);
         match repo.get_tree(&p.r#ref, &p.prefix) {
             Ok(json) => serde_json::to_string_pretty(&json).unwrap_or_default(),
             Err(e) => crate::server::tool_error(&e),
@@ -2144,11 +2190,10 @@ impl AgentStateGraphServer {
     )]
     async fn agentstategraph_search(&self, params: Parameters<SearchValuesParams>) -> String {
         let p = params.0;
-        let forked = match self.ns_repo(p.namespace.as_deref()) {
-            Ok(r) => r,
-            Err(e) => return crate::server::tool_error(&e),
+        let repo = match self.handle(p.namespace.as_deref()) {
+            Ok(repo) => repo,
+            Err(e) => return e,
         };
-        let repo = forked.as_ref().unwrap_or(&self.repo);
         match repo.search_values(&p.r#ref, &p.query, p.max_results) {
             Ok(results) if results.is_empty() => "No matches found.".to_string(),
             Ok(results) => {
@@ -2167,11 +2212,10 @@ impl AgentStateGraphServer {
     )]
     async fn agentstategraph_stats(&self, params: Parameters<StatsParams>) -> String {
         let p = params.0;
-        let forked = match self.ns_repo(p.namespace.as_deref()) {
-            Ok(r) => r,
-            Err(e) => return crate::server::tool_error(&e),
+        let repo = match self.handle(p.namespace.as_deref()) {
+            Ok(repo) => repo,
+            Err(e) => return e,
         };
-        let repo = forked.as_ref().unwrap_or(&self.repo);
         match repo.stats(&p.r#ref) {
             Ok(json) => serde_json::to_string_pretty(&json).unwrap_or_default(),
             Err(e) => crate::server::tool_error(&e),
@@ -2183,11 +2227,10 @@ impl AgentStateGraphServer {
     )]
     async fn agentstategraph_commit_graph(&self, params: Parameters<CommitGraphParams>) -> String {
         let p = params.0;
-        let forked = match self.ns_repo(p.namespace.as_deref()) {
-            Ok(r) => r,
-            Err(e) => return crate::server::tool_error(&e),
+        let repo = match self.handle(p.namespace.as_deref()) {
+            Ok(repo) => repo,
+            Err(e) => return e,
         };
-        let repo = forked.as_ref().unwrap_or(&self.repo);
         match repo.commit_graph(&p.r#ref, p.depth) {
             Ok(nodes) => serde_json::to_string_pretty(&nodes).unwrap_or_default(),
             Err(e) => crate::server::tool_error(&e),
@@ -2215,7 +2258,11 @@ impl AgentStateGraphServer {
         description = "GC dry-run: report what a garbage collection would reclaim (live/reclaimable objects, estimated reclaimable bytes, estimated post-vacuum size) WITHOUT mutating anything. Refuses to recommend a sweep if history isn't fully distilled."
     )]
     async fn agentstategraph_gc_dry_run(&self, _params: Parameters<GcParams>) -> String {
-        match self.repo.gc_dry_run() {
+        let repo = match self.handle(None) {
+            Ok(repo) => repo,
+            Err(e) => return e,
+        };
+        match repo.gc_dry_run() {
             Ok(json) => serde_json::to_string_pretty(&json).unwrap_or_default(),
             Err(e) => crate::server::tool_error(&e),
         }
@@ -2232,7 +2279,11 @@ impl AgentStateGraphServer {
             checkpoint_every: p.checkpoint_every.unwrap_or(default.checkpoint_every),
             keep_milestones: p.keep_milestones.unwrap_or(default.keep_milestones),
         };
-        match self.repo.gc_sweep(policy, p.mutate, p.vacuum) {
+        let repo = match self.handle(None) {
+            Ok(repo) => repo,
+            Err(e) => return e,
+        };
+        match repo.gc_sweep(policy, p.mutate, p.vacuum) {
             Ok(json) => serde_json::to_string_pretty(&json).unwrap_or_default(),
             Err(e) => crate::server::tool_error(&e),
         }
@@ -2242,7 +2293,11 @@ impl AgentStateGraphServer {
         description = "Compact the store, returning freed pages to the OS (VACUUM). Run after a sweep to actually shrink the file. Reports bytes before/after/reclaimed."
     )]
     async fn agentstategraph_gc_vacuum(&self, _params: Parameters<GcParams>) -> String {
-        match self.repo.gc_vacuum() {
+        let repo = match self.handle(None) {
+            Ok(repo) => repo,
+            Err(e) => return e,
+        };
+        match repo.gc_vacuum() {
             Ok(json) => serde_json::to_string_pretty(&json).unwrap_or_default(),
             Err(e) => crate::server::tool_error(&e),
         }
@@ -2253,11 +2308,10 @@ impl AgentStateGraphServer {
     )]
     async fn agentstategraph_intent_tree(&self, params: Parameters<IntentTreeParams>) -> String {
         let p = params.0;
-        let forked = match self.ns_repo(p.namespace.as_deref()) {
-            Ok(r) => r,
-            Err(e) => return crate::server::tool_error(&e),
+        let repo = match self.handle(p.namespace.as_deref()) {
+            Ok(repo) => repo,
+            Err(e) => return e,
         };
-        let repo = forked.as_ref().unwrap_or(&self.repo);
         match repo.intent_tree(&p.r#ref, p.root_commit_id.as_deref()) {
             Ok(json) => serde_json::to_string_pretty(&json).unwrap_or_default(),
             Err(e) => crate::server::tool_error(&e),
@@ -2579,9 +2633,15 @@ impl AgentStateGraphServer {
     // -- Sync (DESIGN.md Plan G t-008) ------------------------------------
 
     /// The repository a sync tool works in, shared for the blocking pool.
+    /// Sync moves refs, commits and objects for the whole store, so it stays
+    /// on `Repository` (DESIGN.md Plan F t-001): a namespace gets a fork.
     fn sync_repo(&self, namespace: Option<&str>) -> Result<Arc<Repository>, String> {
-        Ok(match self.ns_repo(namespace)? {
-            Some(forked) => Arc::new(forked),
+        Ok(match namespace {
+            Some(name) => {
+                let ns =
+                    Namespace::new(name).map_err(|e| format!("Invalid namespace '{name}': {e}"))?;
+                Arc::new(self.repo.fork_namespace(ns))
+            }
             None => Arc::clone(&self.repo),
         })
     }
@@ -2844,6 +2904,21 @@ pub fn infer_change_tokens(
     Ok(infer_tokens_from_diff(&diff))
 }
 
+/// [`infer_change_tokens`], for a speculation of a handle's.
+fn speculation_tokens(
+    repo: &ScopedRepo,
+    handle: SpecHandle,
+) -> Result<Vec<String>, agentstategraph::RepoError> {
+    let comparison = repo.compare_speculations(&[handle])?;
+    let diff = comparison
+        .entries
+        .into_iter()
+        .next()
+        .map(|e| e.diff_from_base)
+        .unwrap_or_default();
+    Ok(infer_tokens_from_diff(&diff))
+}
+
 /// Pure token-inference helper, extracted for testability. See
 /// `infer_change_tokens` for the rule set.
 pub fn infer_tokens_from_diff(diff: &[DiffOp]) -> Vec<String> {
@@ -3060,6 +3135,13 @@ mod tests {
         }
     }
 
+    /// A handle acting as the server's tool calls do: a speculation made
+    /// through it is one the speculation tools reach. A plain repository's
+    /// speculations belong to no caller, so no handle reaches them.
+    fn as_server(repo: &Repository) -> ScopedRepo {
+        repo.scoped(CallContext::new(MCP_AGENT)).unwrap()
+    }
+
     /// A repository with `/victim` on main, and a speculation that removes
     /// it: a change carrying the `destructive` token.
     fn destructive_speculation() -> (Arc<Repository>, u64) {
@@ -3074,8 +3156,9 @@ mod tests {
             CommitOptions::new("seed", IntentCategory::Checkpoint, "seed"),
         )
         .unwrap();
-        let handle = repo.speculate("main", None).unwrap();
-        repo.spec_delete(handle, "/victim").unwrap();
+        let server = as_server(&repo);
+        let handle = server.speculate("main", None).unwrap();
+        server.spec_delete(handle, "/victim").unwrap();
         (repo, handle.id())
     }
 
@@ -3130,8 +3213,9 @@ mod tests {
         )));
         repo.init().unwrap();
         let server = AgentStateGraphServer::new(Arc::clone(&repo));
-        let handle = repo.speculate("main", None).unwrap();
-        repo.spec_set(handle, "/added", &agentstategraph_core::Object::int(1))
+        let handle = as_server(&repo).speculate("main", None).unwrap();
+        as_server(&repo)
+            .spec_set(handle, "/added", &agentstategraph_core::Object::int(1))
             .unwrap();
         let out = server
             .agentstategraph_commit_spec(Parameters(commit_spec_params(handle.id())))
@@ -3242,7 +3326,7 @@ mod tests {
         )));
         repo.init().unwrap();
         let server = AgentStateGraphServer::new(Arc::clone(&repo));
-        let handle = repo.speculate("main", None).unwrap();
+        let handle = as_server(&repo).speculate("main", None).unwrap();
         let doc = serde_json::json!({"ids": [u64::MAX, 7], "nested": {"ok": true}});
 
         let out = server
@@ -3256,11 +3340,12 @@ mod tests {
             }))
             .await;
         assert!(out.starts_with("Applied"), "{out}");
-        repo.commit_speculation(
-            handle,
-            CommitOptions::new("test", IntentCategory::Refine, "spec"),
-        )
-        .unwrap();
+        as_server(&repo)
+            .commit_speculation(
+                handle,
+                CommitOptions::new("test", IntentCategory::Refine, "spec"),
+            )
+            .unwrap();
         assert_eq!(repo.get_json("main", "/doc").unwrap(), doc);
     }
 
@@ -3373,5 +3458,259 @@ mod tests {
             .agentstategraph_remote_remove(Parameters(RemoteNameParams { name: "hub".into() }))
             .await;
         assert!(removed.contains("\"removed\": true"), "{removed}");
+    }
+
+    // -- Each call through its own handle (DESIGN.md Plan F t-007) --------
+
+    /// A tool's parameters from JSON.
+    fn params<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> Parameters<T> {
+        Parameters(serde_json::from_value(value).expect("tool parameters"))
+    }
+
+    /// A server over a fresh store with the namespaces `team-a` and `team-b`
+    /// initialized.
+    fn server_with_teams() -> (Arc<Repository>, AgentStateGraphServer) {
+        let repo = Arc::new(Repository::new(Box::new(
+            SqliteStorage::in_memory().expect("in-memory sqlite"),
+        )));
+        repo.init().unwrap();
+        for team in ["team-a", "team-b"] {
+            repo.create_namespace(team).unwrap();
+            repo.fork_namespace(Namespace::new(team).unwrap())
+                .init()
+                .unwrap();
+        }
+        let server = AgentStateGraphServer::new(Arc::clone(&repo));
+        (repo, server)
+    }
+
+    fn team(repo: &Repository, name: &str) -> Repository {
+        repo.fork_namespace(Namespace::new(name).unwrap())
+    }
+
+    /// A write naming a namespace lands there, and its commit records the
+    /// server's agent as its agent and principal.
+    #[tokio::test]
+    async fn a_tool_call_acts_in_the_namespace_it_names() {
+        let (repo, server) = server_with_teams();
+        let out = server
+            .agentstategraph_set(params(serde_json::json!({
+                "path": "/x",
+                "value": 1,
+                "intent_category": "Refine",
+                "intent_description": "write in team-a",
+                "namespace": "team-a",
+            })))
+            .await;
+        assert!(out.starts_with("Committed"), "{out}");
+        let team_a = team(&repo, "team-a");
+        assert_eq!(team_a.get_json("main", "/x").unwrap(), serde_json::json!(1));
+        assert!(repo.get_json("main", "/x").is_err());
+        let commit = &team_a.log("main", 1).unwrap()[0];
+        assert_eq!(commit.agent_id, MCP_AGENT);
+        assert_eq!(commit.authority.principal, MCP_AGENT);
+
+        let bad = server
+            .agentstategraph_get(params(serde_json::json!({
+                "path": "/x",
+                "namespace": "not a namespace",
+            })))
+            .await;
+        assert!(bad.starts_with("Error: Invalid namespace"), "{bad}");
+    }
+
+    /// A speculation made in a namespace is found by the calls that take
+    /// only its handle, and commits there. Each call used to fork the
+    /// repository, and the server kept the fork to find it again.
+    #[tokio::test]
+    async fn a_speculation_stays_in_its_namespace() {
+        let (repo, server) = server_with_teams();
+        let made = server
+            .agentstategraph_speculate(params(serde_json::json!({
+                "from": "main",
+                "namespace": "team-a",
+            })))
+            .await;
+        let handle_id: u64 = made
+            .split("handle_id=")
+            .nth(1)
+            .and_then(|rest| rest.split(' ').next())
+            .and_then(|id| id.parse().ok())
+            .unwrap_or_else(|| panic!("{made}"));
+        let modified = server
+            .agentstategraph_spec_modify(params(serde_json::json!({
+                "handle_id": handle_id,
+                "operations": [{ "op": "set", "path": "/y", "value": "speculated" }],
+            })))
+            .await;
+        assert!(modified.starts_with("Applied"), "{modified}");
+        let compared = server
+            .agentstategraph_compare(params(serde_json::json!({ "handle_ids": [handle_id] })))
+            .await;
+        assert!(compared.contains("\"changes\": 1"), "{compared}");
+        let committed = server
+            .agentstategraph_commit_spec(Parameters(commit_spec_params(handle_id)))
+            .await
+            .unwrap_or_else(|refusal| panic!("refused: {refusal}"));
+        assert!(
+            committed.starts_with("Speculation committed"),
+            "{committed}"
+        );
+        assert_eq!(
+            team(&repo, "team-a").get_json("main", "/y").unwrap(),
+            serde_json::json!("speculated")
+        );
+        assert!(repo.get_json("main", "/y").is_err());
+
+        // It's gone, and the server forgot where it was.
+        let discarded = server
+            .agentstategraph_discard(Parameters(DiscardParams { handle_id }))
+            .await;
+        assert!(discarded.starts_with("Error"), "{discarded}");
+        assert!(server.spec_namespaces.lock().unwrap().is_empty());
+    }
+
+    /// With a session scoped to one namespace active, a call naming another
+    /// is refused. A fork acted in the session's namespace whatever the
+    /// call named.
+    #[tokio::test]
+    async fn a_call_outside_the_active_sessions_namespace_is_refused() {
+        let (repo, server) = server_with_teams();
+        let created: serde_json::Value = serde_json::from_str(
+            &server
+                .agentstategraph_create_session(params(serde_json::json!({
+                    "agent_id": "agent/session",
+                    "working_branch": "main",
+                    "namespace_id": "team-a",
+                })))
+                .await,
+        )
+        .unwrap();
+        let session = created["id"].as_str().unwrap().to_string();
+        let entered = server
+            .agentstategraph_enter_session(params(serde_json::json!({ "session_id": session })))
+            .await;
+        assert!(entered.contains("entered"), "{entered}");
+
+        let write = |namespace: Option<&str>| {
+            let mut args = serde_json::json!({
+                "path": "/z",
+                "value": "in the session",
+                "intent_category": "Refine",
+                "intent_description": "write",
+            });
+            if let Some(ns) = namespace {
+                args["namespace"] = ns.into();
+            }
+            server.agentstategraph_set(params(args))
+        };
+        let refused = write(Some("team-b")).await;
+        assert!(refused.starts_with("Error [invalid_context]"), "{refused}");
+        assert!(team(&repo, "team-b").get_json("main", "/z").is_err());
+
+        // Naming none, or the session's, works in the session's namespace.
+        let out = write(None).await;
+        assert!(out.starts_with("Committed"), "{out}");
+        assert_eq!(
+            team(&repo, "team-a").get_json("main", "/z").unwrap(),
+            serde_json::json!("in the session")
+        );
+        assert!(write(Some("team-a")).await.starts_with("Committed"));
+    }
+
+    /// A call joins the epoch the server entered, as plain calls did: once
+    /// that epoch is sealed, a write that would join it is refused.
+    #[tokio::test]
+    async fn a_call_joins_the_active_epoch() {
+        let (_repo, server) = server_with_teams();
+        let created = server
+            .agentstategraph_create_epoch(params(serde_json::json!({
+                "id": "e-1",
+                "description": "the import",
+                "root_intents": [],
+            })))
+            .await;
+        assert!(created.contains("created"), "{created}");
+        let entered = server
+            .agentstategraph_enter_epoch(params(serde_json::json!({ "epoch_id": "e-1" })))
+            .await;
+        assert!(entered.contains("entered"), "{entered}");
+        let write = || {
+            server.agentstategraph_set(params(serde_json::json!({
+                "path": "/imported",
+                "value": true,
+                "intent_category": "Refine",
+                "intent_description": "import",
+            })))
+        };
+        let out = write().await;
+        assert!(out.starts_with("Committed"), "{out}");
+        let sealed = server
+            .agentstategraph_seal_epoch(params(serde_json::json!({
+                "id": "e-1",
+                "summary": "done",
+            })))
+            .await;
+        assert!(sealed.contains("sealed"), "{sealed}");
+        let refused = write().await;
+        assert!(refused.starts_with("Error"), "{refused}");
+    }
+
+    /// `/policies` is the policy store's (DESIGN.md Plan F t-004): the
+    /// write tools can't change it, and the policy tools still can.
+    #[tokio::test]
+    async fn the_write_tools_cant_change_policies() {
+        let (_repo, server) = server_with_teams();
+        let refused = server
+            .agentstategraph_set(params(serde_json::json!({
+                "path": "/policies/forged",
+                "value": { "allow": "everything" },
+                "intent_category": "Refine",
+                "intent_description": "rewrite the rules",
+            })))
+            .await;
+        assert!(refused.starts_with("Error [reserved_path]"), "{refused}");
+        let now = Utc::now().to_rfc3339();
+        let proposed = server
+            .agentstategraph_policy_propose(Parameters(PolicyProposeParams {
+                r#ref: "main".into(),
+                policy: serde_json::json!({
+                    "path": "change-control/reviewed",
+                    "version": 0,
+                    "situation": "a reviewed change",
+                    "situation_selector": { "kind": "always" },
+                    "allow": [{ "action": "promote_speculation" }],
+                    "proposed_by": "alice",
+                    "proposed_at": now,
+                    "active_from": now,
+                }),
+            }))
+            .await;
+        assert!(!proposed.starts_with("Error"), "{proposed}");
+    }
+
+    /// The taint tools act as the agent they name: the taint and its
+    /// commits carry it.
+    #[tokio::test]
+    async fn a_taint_tool_acts_as_the_agent_it_names() {
+        let (repo, server) = server_with_teams();
+        let out = server
+            .agentstategraph_taint(params(serde_json::json!({
+                "path": "/apps",
+                "name": "stale",
+                "effect": "warn",
+                "reason": "the import failed",
+                "agent_id": "agent/auditor",
+            })))
+            .await;
+        assert!(out.contains("\"ok\":true"), "{out}");
+        let listed: serde_json::Value = serde_json::from_str(
+            &server
+                .agentstategraph_list_taints(params(serde_json::json!({})))
+                .await,
+        )
+        .unwrap();
+        assert_eq!(listed["taints"][0]["agent_id"], "agent/auditor");
+        assert_eq!(repo.log("main", 1).unwrap()[0].agent_id, "agent/auditor");
     }
 }

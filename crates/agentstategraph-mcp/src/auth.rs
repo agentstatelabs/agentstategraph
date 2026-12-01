@@ -24,7 +24,10 @@ use axum::{
 use chrono::{DateTime, Utc};
 use rand::{RngCore, TryRngCore};
 
-use agentstategraph::Repository;
+use agentstategraph::{
+    Action, Authorizer, CallContext, Decision, GuardedRepository, RepoError, Repository,
+    ScopedRepo, Target,
+};
 
 /// Optional capability/meta fields for [`TenantManager::create_key_with`].
 #[derive(Default)]
@@ -58,9 +61,10 @@ pub struct ApiKey {
     #[serde(default)]
     pub commit_agent_id: Option<String>,
     /// Optional namespace this key is bound to. Requests with it work in that
-    /// namespace and name refs by branch only: commit ids reach across
-    /// namespaces, and store-wide endpoints (GC, history) refuse it. `None`
-    /// means the server's configured default namespace, with no limits.
+    /// namespace and name only its commits by id (another namespace's read
+    /// as not found), and store-wide endpoints (GC, history, sync) refuse
+    /// it. `None` means the server's configured default namespace, with no
+    /// limits.
     #[serde(default)]
     pub namespace_id: Option<String>,
     /// Whether this key is allowed to issue commits tagged
@@ -200,13 +204,96 @@ pub struct AuthContext {
     pub namespace_id: Option<String>,
 }
 
+/// Who a request is, and where its calls go (DESIGN.md Plan F t-007). The
+/// auth middleware puts one in the request's extensions, from its key.
+///
+/// Handlers act through [`Caller::handle_as`]: a [`ScopedRepo`] in the key's
+/// namespace (else the server's), whose principal is the key's id. With
+/// auth off there's no key, and the principal is the agent.
+#[derive(Clone)]
+pub struct Caller {
+    repo: Arc<Repository>,
+    /// For a key bound to a namespace: the repository its handles come
+    /// from, which refuses reading other namespaces' commits.
+    bound: Option<Arc<GuardedRepository>>,
+    principal: Option<String>,
+    agent: Option<String>,
+    namespace: Option<agentstategraph_core::Namespace>,
+}
+
+impl std::fmt::Debug for Caller {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Caller")
+            .field("principal", &self.principal)
+            .field("agent", &self.agent)
+            .field("namespace", &self.namespace)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Caller {
+    /// A handle for this caller acting as `agent`: the commits it makes
+    /// carry `agent`, and the key's id as their principal.
+    pub fn handle_as(&self, agent: &str) -> Result<ScopedRepo, RepoError> {
+        let mut context = CallContext::new(agent);
+        if let Some(principal) = &self.principal {
+            context = context.with_principal(principal.clone());
+        }
+        if let Some(namespace) = &self.namespace {
+            context = context.with_namespace(namespace.clone());
+        }
+        match &self.bound {
+            Some(guarded) => guarded.scoped(context),
+            None => self.repo.scoped(context),
+        }
+    }
+
+    /// A handle for a call that names no agent, such as a read: it acts as
+    /// the key's agent, else its id, else `http`.
+    pub fn handle(&self) -> Result<ScopedRepo, RepoError> {
+        let agent = self
+            .agent
+            .as_deref()
+            .or(self.principal.as_deref())
+            .unwrap_or("http");
+        self.handle_as(agent)
+    }
+}
+
+/// What a key bound to a namespace may do through a handle: everything a
+/// handle does, except read another namespace's commits by id or prefix
+/// ([`Action::ReadAcross`]). Its handles already work only in its
+/// namespace; the server's other limits on such keys stay in the handlers.
+struct OwnNamespaceOnly;
+
+impl Authorizer for OwnNamespaceOnly {
+    fn check(&self, _: &CallContext, action: Action, target: &Target) -> Decision {
+        match action {
+            Action::ReadAcross => Decision::Deny(format!(
+                "this key is bound to the namespace '{}'",
+                target.namespace.as_str()
+            )),
+            _ => Decision::Allow,
+        }
+    }
+}
+
+/// The repositories serving the keys bound to one namespace.
+struct BoundNamespace {
+    /// A fork of the default repository in the namespace, limited to branch
+    /// names: the request's repository for what a handle doesn't do (the
+    /// remotes listing).
+    repo: Arc<Repository>,
+    /// Where the keys' handles come from.
+    guarded: Arc<GuardedRepository>,
+}
+
 /// Manages tenants, API keys, and per-tenant Repository instances.
 pub struct TenantManager {
     /// Key hash → key.
     keys: RwLock<HashMap<String, StoredKey>>,
-    /// Namespace → the repository serving keys bound to it: a fork of the
-    /// default repository, limited to branch names.
-    namespace_repos: RwLock<HashMap<String, Arc<Repository>>>,
+    /// Namespace → the repositories serving keys bound to it.
+    namespace_repos: RwLock<HashMap<String, Arc<BoundNamespace>>>,
     /// Default repo (used when auth is disabled)
     default_repo: Arc<Repository>,
     /// The tenant this process serves (`--tenant`). A non-admin key for
@@ -537,7 +624,8 @@ impl TenantManager {
         &self.tenant_id
     }
 
-    /// The repository a request works in. With auth disabled, the default
+    /// The repository a request works in, for what a [`Caller`]'s handle
+    /// doesn't do (sync, remotes). With auth disabled, the default
     /// repository. With auth enabled, the key must be live and, unless it is
     /// an admin key, belong to this process's tenant; a key bound to a
     /// namespace gets a repository in that namespace, limited to branch
@@ -558,34 +646,62 @@ impl TenantManager {
         }
         match stored.namespace_id.as_deref() {
             None => Ok(self.default_repo.clone()),
-            Some(ns) => self.namespace_repo(ns),
+            Some(ns) => Ok(Arc::clone(&self.namespace_repos(ns)?.repo)),
         }
     }
 
-    /// The (cached) branch-names-only fork of the default repository in
-    /// namespace `ns`.
-    fn namespace_repo(&self, ns: &str) -> Result<Arc<Repository>, AuthError> {
-        if let Some(repo) = self
+    /// Who a request with `auth` is (see [`Caller`]). Call it after
+    /// [`Self::get_repo`] has accepted the request's key.
+    pub fn caller(&self, auth: &AuthContext) -> Result<Caller, AuthError> {
+        let (namespace, bound) = match auth.namespace_id.as_deref() {
+            None => (None, None),
+            Some(ns) => (
+                Some(
+                    agentstategraph_core::Namespace::new(ns)
+                        .map_err(|_| AuthError::BadKeyNamespace)?,
+                ),
+                Some(Arc::clone(&self.namespace_repos(ns)?.guarded)),
+            ),
+        };
+        Ok(Caller {
+            repo: Arc::clone(&self.default_repo),
+            bound,
+            principal: auth.key_id.clone(),
+            agent: auth.commit_agent_id.clone(),
+            namespace,
+        })
+    }
+
+    /// The (cached) repositories serving keys bound to namespace `ns`.
+    fn namespace_repos(&self, ns: &str) -> Result<Arc<BoundNamespace>, AuthError> {
+        if let Some(bound) = self
             .namespace_repos
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(ns)
         {
-            return Ok(Arc::clone(repo));
+            return Ok(Arc::clone(bound));
         }
         let namespace =
             agentstategraph_core::Namespace::new(ns).map_err(|_| AuthError::BadKeyNamespace)?;
-        let repo = Arc::new(
-            self.default_repo
-                .fork_namespace(namespace)
-                .with_branch_refs_only(),
-        );
+        let bound = Arc::new(BoundNamespace {
+            repo: Arc::new(
+                self.default_repo
+                    .fork_namespace(namespace.clone())
+                    .with_branch_refs_only(),
+            ),
+            guarded: Arc::new(
+                self.default_repo
+                    .fork_namespace(namespace)
+                    .guarded(Arc::new(OwnNamespaceOnly)),
+            ),
+        });
         Ok(Arc::clone(
             self.namespace_repos
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .entry(ns.to_string())
-                .or_insert(repo),
+                .or_insert(bound),
         ))
     }
 }
@@ -837,9 +953,12 @@ pub async fn auth_middleware(
         }
     };
 
-    // Inject the resolved repo and auth context into request extensions
-    // so handlers can access them.
+    let caller = tenant_mgr.caller(&ctx)?;
+
+    // Inject the resolved repo, the caller and the auth context into
+    // request extensions so handlers can access them.
     request.extensions_mut().insert(repo);
+    request.extensions_mut().insert(caller);
     request.extensions_mut().insert(ctx);
 
     Ok(next.run(request).await)

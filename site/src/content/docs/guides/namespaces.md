@@ -15,7 +15,7 @@ Namespaces partition **branches**. They are not a security boundary on their own
 
 A store keeps one pool of objects and commits, shared by every namespace. Content addressing deduplicates identical data across namespaces, and a commit id names the same commit whichever namespace you ask from. So:
 
-- **Commit ids reach across namespaces.** Anywhere a ref is accepted, a commit id or id prefix also works, and it resolves over every commit in the store. A caller who can name another namespace's commit can read that state.
+- **Commit ids reach across namespaces** through a plain `Repository`. Anywhere a ref is accepted, a commit id or id prefix also works, and it resolves over every commit in the store. A caller who can name another namespace's commit can read that state. A per-caller handle (`Repository::scoped`) resolves ids only to its own namespace's commits, unless its authorizer allows reading across namespaces.
 - **The MCP server trusts its client.** Its tools take a per-call `namespace`, so an MCP client can work in any namespace.
 - **Some operations cover the whole store:** GC (dry run, sweep, vacuum), the history report, sessions, taints and reminders.
 
@@ -24,10 +24,10 @@ A store keeps one pool of objects and commits, shared by every namespace. Conten
 Over HTTP, give the client an API key bound to the namespace: `namespace_id` when an admin creates it (`POST /api/admin/keys`). Requests with that key:
 
 - read and write only that namespace;
-- name refs by **branch only** — commit ids and prefixes get `403`, because they would reach other namespaces;
-- can't use the store-wide endpoints (`/api/gc/*`, `/api/history`), which get `403`.
+- name refs by branch, or by the id or prefix of a commit of that namespace; another namespace's commits read as not found (`404`);
+- can't use the store-wide endpoints (`/api/gc/*`, `/api/history`) or sync, which get `403`.
 
-In the library, the same limit is `Repository::fork_namespace(ns).with_branch_refs_only()`.
+Each request acts through a handle for its key: the key's id is the principal its commits record. In the library, the same limit is a handle from `Repository::guarded` whose authorizer refuses `Action::ReadAcross`.
 
 ## Tenants
 

@@ -27,10 +27,12 @@ use tower_governor::key_extractor::PeerIpKeyExtractor;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tracing::{info, warn};
 
-use agentstategraph::{CommitOptions, RepoError, Repository, RetentionPolicy};
+use agentstategraph::{CommitOptions, RepoError, Repository, RetentionPolicy, ScopedRepo};
 use agentstategraph_core::IntentCategory;
 
-use crate::auth::{self, AuthContext, CreateKeyOptions, KeyRef, KeyStoreError, TenantManager};
+use crate::auth::{
+    self, AuthContext, Caller, CreateKeyOptions, KeyRef, KeyStoreError, TenantManager,
+};
 use oxtel::sdk::metrics::MeterProvider;
 
 /// Compiled config for per-peer-IP governor.
@@ -948,11 +950,12 @@ struct PathQuery {
 }
 
 async fn get_state(
-    Extension(repo): Extension<AppState>,
+    Extension(caller): Extension<Caller>,
     Path(ref_name): Path<String>,
     Query(q): Query<PathQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     blocking(move || {
+        let repo = caller.handle()?;
         let path = q.path.as_deref().unwrap_or("/");
         let value = repo.get_json(&ref_name, path)?;
         Ok(Json(value))
@@ -961,11 +964,12 @@ async fn get_state(
 }
 
 async fn list_paths(
-    Extension(repo): Extension<AppState>,
+    Extension(caller): Extension<Caller>,
     Path(ref_name): Path<String>,
     Query(q): Query<PathQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     blocking(move || {
+        let repo = caller.handle()?;
         let prefix = q.prefix.as_deref().unwrap_or("/");
         let paths = repo.list_paths(&ref_name, prefix, q.max_depth)?;
         Ok(Json(
@@ -976,11 +980,12 @@ async fn list_paths(
 }
 
 async fn search_values(
-    Extension(repo): Extension<AppState>,
+    Extension(caller): Extension<Caller>,
     Path(ref_name): Path<String>,
     Query(q): Query<PathQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     blocking(move || {
+        let repo = caller.handle()?;
         let query = q.query.as_deref().unwrap_or("");
         if query.is_empty() {
             return Ok(Json(
@@ -1013,7 +1018,7 @@ struct SetRequest {
 }
 
 async fn set_value(
-    Extension(repo): Extension<AppState>,
+    Extension(caller): Extension<Caller>,
     Extension(ctx): Extension<AuthContext>,
     Path(ref_name): Path<String>,
     Json(req): Json<SetRequest>,
@@ -1021,6 +1026,7 @@ async fn set_value(
     blocking(move || {
         let category = enforce_migrate_capability(parse_category(&req.intent_category), &ctx);
         let agent = resolve_agent(&ctx, req.agent);
+        let repo = caller.handle_as(&agent)?;
         let mut opts = CommitOptions::new(agent, category, &req.intent_description);
         if let Some(r) = req.reasoning {
             opts = opts.with_reasoning(r);
@@ -1050,7 +1056,7 @@ struct DeleteRequest {
 }
 
 async fn delete_value(
-    Extension(repo): Extension<AppState>,
+    Extension(caller): Extension<Caller>,
     Extension(ctx): Extension<AuthContext>,
     Path(ref_name): Path<String>,
     Json(req): Json<DeleteRequest>,
@@ -1058,6 +1064,7 @@ async fn delete_value(
     blocking(move || {
         let category = enforce_migrate_capability(parse_category(&req.intent_category), &ctx);
         let agent = resolve_agent(&ctx, req.agent);
+        let repo = caller.handle_as(&agent)?;
         let opts = CommitOptions::new(agent, category, &req.intent_description);
         let commit_id = repo.delete(&ref_name, &req.path, opts)?;
         Ok(Json(
@@ -1075,11 +1082,12 @@ struct LogQuery {
 }
 
 async fn get_log(
-    Extension(repo): Extension<AppState>,
+    Extension(caller): Extension<Caller>,
     Path(ref_name): Path<String>,
     Query(q): Query<LogQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     blocking(move || {
+        let repo = caller.handle()?;
         let limit = q.limit.unwrap_or(20);
         let commits = repo.log(&ref_name, limit)?;
         let entries: Vec<serde_json::Value> = commits
@@ -1114,11 +1122,12 @@ struct BlameQuery {
 }
 
 async fn blame(
-    Extension(repo): Extension<AppState>,
+    Extension(caller): Extension<Caller>,
     Path(ref_name): Path<String>,
     Query(q): Query<BlameQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     blocking(move || {
+        let repo = caller.handle()?;
         let (entry, trace) = repo.blame_with_trace(&ref_name, &q.path)?;
         let mut entry = serde_json::to_value(&entry).unwrap_or_default();
         if let Some(trace) = trace {
@@ -1137,10 +1146,11 @@ struct DiffQuery {
 }
 
 async fn diff(
-    Extension(repo): Extension<AppState>,
+    Extension(caller): Extension<Caller>,
     Query(q): Query<DiffQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     blocking(move || {
+        let repo = caller.handle()?;
         let ops = repo.diff(&q.ref_a, &q.ref_b)?;
         Ok(Json(serde_json::to_value(&ops).unwrap_or_default()))
     })
@@ -1161,11 +1171,12 @@ struct QueryRequest {
 }
 
 async fn query_commits(
-    Extension(repo): Extension<AppState>,
+    Extension(caller): Extension<Caller>,
     Path(ref_name): Path<String>,
     Json(req): Json<QueryRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     blocking(move || {
+        let repo = caller.handle()?;
         let filters = agentstategraph_core::QueryFilters {
             agent_id: req.agent_id,
             intent_category: req.intent_category,
@@ -1206,11 +1217,12 @@ struct GraphQuery {
 }
 
 async fn commit_graph(
-    Extension(repo): Extension<AppState>,
+    Extension(caller): Extension<Caller>,
     Path(ref_name): Path<String>,
     Query(q): Query<GraphQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     blocking(move || {
+        let repo = caller.handle()?;
         let depth = q.depth.unwrap_or(50);
         let nodes = repo.commit_graph(&ref_name, depth)?;
         Ok(Json(serde_json::json!(nodes)))
@@ -1247,11 +1259,12 @@ async fn history(
 }
 
 async fn gc_dry_run(
-    Extension(repo): Extension<AppState>,
+    Extension(caller): Extension<Caller>,
     Extension(ctx): Extension<AuthContext>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     blocking(move || {
         store_wide(&ctx)?;
+        let repo = caller.handle()?;
         Ok(Json(repo.gc_dry_run()?))
     })
     .await
@@ -1269,12 +1282,13 @@ struct SweepRequest {
 }
 
 async fn gc_sweep(
-    Extension(repo): Extension<AppState>,
+    Extension(caller): Extension<Caller>,
     Extension(ctx): Extension<AuthContext>,
     Json(req): Json<SweepRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     blocking(move || {
         store_wide(&ctx)?;
+        let repo = caller.handle()?;
         let default = RetentionPolicy::default();
         let policy = RetentionPolicy {
             keep_recent: req.keep_recent.unwrap_or(default.keep_recent),
@@ -1293,11 +1307,12 @@ async fn gc_sweep(
 }
 
 async fn gc_vacuum(
-    Extension(repo): Extension<AppState>,
+    Extension(caller): Extension<Caller>,
     Extension(ctx): Extension<AuthContext>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     blocking(move || {
         store_wide(&ctx)?;
+        let repo = caller.handle()?;
         let report = repo.gc_vacuum()?;
         crate::store_gauges::record_vacuum(&report);
         Ok(Json(report))
@@ -1325,10 +1340,11 @@ struct BranchQuery {
 }
 
 async fn list_branches(
-    Extension(repo): Extension<AppState>,
+    Extension(caller): Extension<Caller>,
     Query(q): Query<BranchQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     blocking(move || {
+        let repo = caller.handle()?;
         let branches = repo.list_branches(q.prefix.as_deref())?;
         let entries: Vec<serde_json::Value> = branches
             .iter()
@@ -1346,10 +1362,11 @@ struct CreateBranchRequest {
 }
 
 async fn create_branch(
-    Extension(repo): Extension<AppState>,
+    Extension(caller): Extension<Caller>,
     Json(req): Json<CreateBranchRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     blocking(move || {
+        let repo = caller.handle()?;
         let from = req.from.as_deref().unwrap_or("main");
         let id = repo.branch(&req.name, from)?;
         Ok(Json(
@@ -1370,13 +1387,14 @@ struct MergeRequest {
 }
 
 async fn merge_branches(
-    Extension(repo): Extension<AppState>,
+    Extension(caller): Extension<Caller>,
     Extension(ctx): Extension<AuthContext>,
     Json(req): Json<MergeRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     blocking(move || {
         let target = req.target.as_deref().unwrap_or("main");
         let agent = resolve_agent(&ctx, req.agent);
+        let repo = caller.handle_as(&agent)?;
         let mut opts = CommitOptions::new(agent, IntentCategory::Merge, &req.intent_description);
         if let Some(r) = req.reasoning {
             opts = opts.with_reasoning(r);
@@ -1543,9 +1561,10 @@ async fn sync_pull(
 // ─── Epochs ─────────────────────────────────────────────────
 
 async fn list_epochs(
-    Extension(repo): Extension<AppState>,
+    Extension(caller): Extension<Caller>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     blocking(move || {
+        let repo = caller.handle()?;
         let entries = repo.list_epochs()?;
         let json: Vec<serde_json::Value> = entries
             .iter()
@@ -1573,10 +1592,11 @@ struct CreateEpochRequest {
 }
 
 async fn create_epoch(
-    Extension(repo): Extension<AppState>,
+    Extension(caller): Extension<Caller>,
     Json(req): Json<CreateEpochRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     blocking(move || {
+        let repo = caller.handle()?;
         let epoch = repo.create_epoch(&req.id, &req.description, vec![])?;
         Ok(Json(
             serde_json::json!({ "id": epoch.id, "status": format!("{:?}", epoch.status) }),
@@ -1592,10 +1612,11 @@ struct SealEpochRequest {
 }
 
 async fn seal_epoch(
-    Extension(repo): Extension<AppState>,
+    Extension(caller): Extension<Caller>,
     Json(req): Json<SealEpochRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     blocking(move || {
+        let repo = caller.handle()?;
         repo.seal_epoch(&req.id, &req.summary)?;
         Ok(Json(serde_json::json!({ "id": req.id, "sealed": true })))
     })
@@ -1605,10 +1626,11 @@ async fn seal_epoch(
 // ─── Stats & Intents ────────────────────────────────────────
 
 async fn stats(
-    Extension(repo): Extension<AppState>,
+    Extension(caller): Extension<Caller>,
     Path(ref_name): Path<String>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     blocking(move || {
+        let repo = caller.handle()?;
         let s = repo.stats(&ref_name)?;
         Ok(Json(s))
     })
@@ -1621,11 +1643,12 @@ struct IntentQuery {
 }
 
 async fn intent_tree(
-    Extension(repo): Extension<AppState>,
+    Extension(caller): Extension<Caller>,
     Path(ref_name): Path<String>,
     Query(q): Query<IntentQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     blocking(move || {
+        let repo = caller.handle()?;
         let tree = repo.intent_tree(&ref_name, q.root_commit_id.as_deref())?;
         Ok(Json(tree))
     })
@@ -1696,6 +1719,7 @@ fn status_for(code: &str) -> StatusCode {
         | "invalid_operation"
         | "invalid_json"
         | "ambiguous_commit_prefix"
+        | "invalid_context"
         | "type_mismatch"
         | "not_a_container"
         | "index_out_of_bounds" => StatusCode::BAD_REQUEST,
@@ -1707,6 +1731,7 @@ fn status_for(code: &str) -> StatusCode {
         | "key_bound_to_namespace"
         | "cross_namespace_denied"
         | "taint_blocked"
+        | "denied"
         | "reserved_ref"
         | "push_blocked"
         | "local_only_ref"
@@ -1740,7 +1765,7 @@ pub(crate) struct ErrorCode(pub(crate) &'static str);
 /// `span_id`, when one was recorded. Reading it is best-effort: a commit
 /// listing doesn't fail for want of its trace.
 pub(crate) fn with_commit_trace(
-    repo: &Repository,
+    repo: &ScopedRepo,
     commit_id: &agentstategraph_core::ObjectId,
     mut entry: serde_json::Value,
 ) -> serde_json::Value {

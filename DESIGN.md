@@ -692,8 +692,8 @@ view, so nothing below it needed a context threaded in.
   caller's own, so another caller's handle reads as not found. A call drops
   GC pins only for a speculation it owns, since handle ids are global.
 - **Not covered by `ScopedRepo`:** sync and `cross_namespace_merge` stay
-  on `Repository`. `fork_namespace` is unchanged, and the surfaces still use
-  it until t-007.
+  on `Repository`. `fork_namespace` is unchanged. The MCP and HTTP servers
+  moved off it in t-007; the FFI and bindings still offer it.
 
 *Then (t-002): the choke point.* `crate::authz` holds `Authorizer`,
 `AuditSink`, `Action`, `Target`, `Decision` and `AuditEvent`. Every
@@ -829,6 +829,39 @@ the host).
     fast-forward merge, which makes no commit of its own.
   - Plain calls are unchanged: the `PolicyStore` runs on a plain repository.
 
+*Then (t-007): the servers.* The MCP and HTTP servers build a `CallContext`
+per call and act through `Repository::scoped`, instead of forking the
+repository for a namespace (decided 2026-11-30: the servers first, the FFI
+and bindings once a release has the Rust API).
+- **MCP.** A tool call's context has the `namespace` it names, the
+  server's active session and epoch (`enter_session`, `enter_epoch` still
+  set the process-wide default, which every call joins), and its agent:
+  `mcp-agent`, or the `agent_id` the taint tools are given. The principal is
+  the agent; a stdio server has no other identity to give. The server
+  remembers each speculation's namespace by handle id, since the calls that
+  take a handle name none, and a speculation is reachable only from its
+  principal and namespace. Since each call is a handle:
+  - a call naming a namespace other than the active session's is refused
+    (`InvalidContext`); a fork acted in the session's namespace instead;
+  - the write tools can't change `/policies` (t-004), and the policy tools,
+    whose store runs on the plain repository, still can.
+
+  Sync (a fork per namespace), `cross_namespace_merge`, the session tools,
+  the history report (with no namespace it spans every namespace, which a
+  handle can't) and the plan, policy and reminder stores stay on the
+  repository.
+- **HTTP.** The auth middleware puts an `auth::Caller` in each request,
+  and handlers get their handle from it. The principal is the key's id
+  (decided 2026-11-30), or the agent with auth off. The agent is the key's
+  `commit_agent_id`, else the request's `agent`. The namespace is the key's
+  `namespace_id`. A key bound to a namespace gets handles from a
+  `GuardedRepository` whose authorizer refuses only `ReadAcross`, so it
+  names its own namespace's commits by id and another's read as not found;
+  it was limited to branch names, since an id resolved over the whole
+  store. The key rules stay in the handlers (decided 2026-11-30): GC, the
+  history report and sync refuse such keys, and `Migrate` needs
+  `can_migrate`. The history report and sync use the plain repository.
+
 - **`ScopedRepo`** exposes the `Repository` operations. Every one of
   them:
   - fills provenance from the context (principal, agent, delegation,
@@ -878,7 +911,7 @@ the host).
 | t-004 | **Policy-backed `Authorizer`.** An `Authorizer` implementation backed by the policy crate, with Cedar evaluated in-process through the `cedar-policy` crate instead of the `cedar` CLI (today one subprocess per evaluation, `agentstategraph-policy-cedar/src/lib.rs:169`). Pass real principal attributes and groups from the context instead of an empty `Agent::"<id>"`. Make `/policies` a protected path that only policy APIs can write. *As built (unreleased):* see "Then (t-004)" above. | 2 |
 | t-005 | **Namespace read isolation.** Commit-id and prefix resolution only sees commits reachable from the context's namespace, through a commit → namespace index maintained on ref moves; measure it against a reachability walk first. Filter sessions, history rollups and control-ref records (Plan G t-001) by namespace. Make cross-namespace reads an explicit authorizer action. *As built (unreleased):* see "Then (t-005)" above. Taints and reminders don't record a namespace, so filtering them is t-011. | 2 |
 | t-006 | **Host-friendly performance.** Add an async facade (`AsyncRepository`) that runs operations on a blocking pool, so tokio hosts don't stall reactor threads. Plan D t-002 already frees storage from the caller's runtime. Bound the per-write epoch-seal check: index sealed commits and check only the commits a ref move would orphan, instead of scanning every epoch and walking the reachable graph (`repo.rs:3085-3129`). Add generation numbers to the commit graph so merge-base and bounded walks stop early. *Partly built (2026-11-07):* the seal check now runs only for a move that could orphan a sealed commit: one of `main` onto a commit that isn't its head or built on it (`seal_check_needed`). A write to any other ref, or a commit on `main`'s head, skips it. Before that it cost every write 0.5 s on a 2.5 GB store with 364 epochs, and up to 1.6 s where seals bound. A rewind still scans every epoch and walks the graph, and the async facade and generation numbers aren't built. | 2 |
-| t-007 | **Context through the surfaces.** The MCP server builds a context per call (namespace from the argument, not `fork_namespace`), and so does the HTTP server (principal from the authenticated key, Plan E t-006). Expose `scoped` in the FFI and language bindings once the Rust API settles. ASG's own server stays a single-store reference server, but it uses the same API. | 2 |
+| t-007 | **Context through the surfaces.** The MCP server builds a context per call (namespace from the argument, not `fork_namespace`), and so does the HTTP server (principal from the authenticated key, Plan E t-006). Expose `scoped` in the FFI and language bindings once the Rust API settles. ASG's own server stays a single-store reference server, but it uses the same API. *As built (unreleased), the servers:* see "Then (t-007)" above. The FFI and bindings are a later task, once a release has the Rust API. | 2 |
 | t-008 | **Store lifecycle.** Export and import a whole store (reusing Plan G's bundle format); purge a store (delete every row for its id, which is clean because dedup is per store); history retention with sealed epochs exempt. Erasing *part* of a store (one person's data) conflicts with content-addressed, sealed history, so it uses redaction commits plus GC: the commit removes the data, history is rewritten past it, and GC drops what's unreachable (decided 2026-10-29). *As built:* `Repository::export_store` writes every ref in every namespace as a Plan G bundle, with the commits they reach and the objects their trees need, so taints, reminders and epochs go too, on `_control`; the control ref's bookkeeping refs, sessions, the search index and history rollups stay behind. `Repository::import_store` stores what the bundle reader verifies, moves no ref until the whole bundle is read and every ref's commit is there with its whole tree, refuses a ref that already points elsewhere, then rebuilds the taint, reminder and epoch tables from the imported control ref. Retention is Plan B's `gc_sweep` with a `RetentionPolicy`, which keeps sealed epochs' commits; an export of a swept store carries the commits whose trees a sweep took without them (`missing_set` reports them as `pruned`). Purge stays the host's (`ctxone-hub tenant purge`), and partial erasure isn't built. | 3 |
 | t-009 | **Rolling-upgrade schema contract.** Migrations follow expand-then-contract, so two versions of an embedder can share a database during a deploy. At startup, refuse a schema newer than the binary understands. Extends Plan D t-006. *As built:* `asg_schema` stamps two numbers per backend, the schema `version` and `compatible_from`, the oldest version a build must understand to use the database. An expand migration leaves `compatible_from` alone; a contract migration raises it to its own version. A build refuses a database whose `compatible_from` is above its own version, with `StorageError::SchemaTooNew`, before migrating anything, and uses a newer build's database as it is otherwise, so a replica that restarts mid-deploy, or a rolled-back one, still starts. Postgres is at version 7 with `compatible_from` 7: version 7 keeps a row's exact JSON beside its JSONB when it holds U+0000, which JSONB can't, and an older build would read the JSONB's U+FFFD instead. SQLite gets its first stamp (version 1); its migrations still check for what they add. | 3 |
 
