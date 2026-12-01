@@ -7,6 +7,10 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [v1.9.0] — 2026-12-01
+
+Plan F is complete. Every language binding and the C ABI can now make a scoped handle for one caller, through one shared JSON operation set. Taints and reminders belong to a namespace: a handle lists, changes and is blocked by only its namespace's, and records without one stay store-wide. Merge bases and the seal check on a rewind of `main` read only the commits that changed, not the whole history, using stored commit generations and a sealed-commit index. On Postgres at 100,000 commits, a merge base now takes milliseconds instead of 15 s. `AsyncRepository` runs calls on tokio's blocking pool, behind the new `async` feature. SQLite schema 4 and Postgres schema 11 are expand migrations: a 1.8.0 build keeps working on a database this release has upgraded.
+
 ### Added
 - **`AsyncRepository` and `AsyncScopedRepo`, behind the `async` feature** (DESIGN.md Plan F t-006). They run calls on tokio's blocking pool, so a tokio host's worker threads don't wait on storage. `run(|repo| ...)` takes any call; `get_json`, `set_json`, `delete`, `merge` and `log` have async methods, and a scoped handle's `call` runs the shared JSON operations. A panic in a call resumes in the awaiting task.
 - **Scoped handles in the C ABI and every binding** (DESIGN.md Plan F t-012). A binding makes one caller's handle from a context (`agent_id`, and optionally `principal`, `namespace`, `session`, `epoch`, `device`, `request_id`, `groups`, `attributes`, `delegation`) and acts through it. The handle works in the context's namespace and stamps the caller on every commit.
