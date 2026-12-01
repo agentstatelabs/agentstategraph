@@ -83,6 +83,17 @@ using var repo = Repository.OpenInMemory();
 // … Repository / TaskStore / PolicyStore APIs …
 ```
 
+## Scoped handles
+
+One caller's handle on a repository (DESIGN.md Plan F t-012). It works in the context's namespace and stamps the context's agent, principal, delegation and device on every commit. `call` runs any operation of the shared set (`ScopedRepository.Operations()`); `get`, `set` and `delete` are typed shortcuts. Handles allow every operation, as a plain repository's do: one can read another namespace's commit by id.
+
+```csharp
+using var team = repo.Scoped(new CallContext("agent/planner") { Principal = "human/ana", Namespace = "team-a" });
+team.Call("init");
+team.Set("/plan", new Dictionary<string, object> { ["steps"] = 3 }, "draft the plan");
+// A failure throws ScopedCallException with a stable Code.
+```
+
 ## Native library loading
 
 At runtime the binding needs to find the native

@@ -2157,10 +2157,143 @@ impl AgentStateGraph {
     }
 }
 
+pyo3::create_exception!(
+    agentstategraph_py,
+    ScopedCallError,
+    PyRuntimeError,
+    "A scoped call's failure. `args` is `(code, message)`, the code stable \
+     (such as `taint_blocked` or `invalid_operation`)."
+);
+
+/// A Python value (anything `json.dumps` takes) as JSON.
+fn py_json(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<serde_json::Value> {
+    let text: String = py
+        .import("json")?
+        .call_method1("dumps", (value,))?
+        .extract()?;
+    serde_json::from_str(&text).map_err(|e| PyRuntimeError::new_err(format!("JSON error: {e}")))
+}
+
+/// One caller's handle on a repository (DESIGN.md Plan F t-012), from
+/// `AgentStateGraph.scoped(context)`. It works in the context's namespace and
+/// stamps the context's agent, principal, delegation and device on every
+/// commit. It allows every operation, as a plain repository's handles do.
+///
+/// `call(operation, request)` runs any operation of the shared set
+/// (`ScopedRepository.operations()`); `get`, `set` and `delete` are typed
+/// shortcuts. A failure raises `ScopedCallError(code, message)`.
+#[pyclass]
+struct ScopedRepository {
+    handle: agentstategraph::ScopedRepo,
+}
+
+impl ScopedRepository {
+    fn run(
+        &self,
+        py: Python<'_>,
+        operation: &str,
+        request: serde_json::Value,
+    ) -> PyResult<PyObject> {
+        match agentstategraph::ops::call(&self.handle, operation, &request) {
+            Ok(value) => json_to_py(py, &value),
+            Err(e) => Err(ScopedCallError::new_err((e.code(), e.to_string()))),
+        }
+    }
+
+    fn commit_of(py: Python<'_>, written: PyObject) -> PyResult<String> {
+        written.bind(py).get_item("commit")?.extract::<String>()
+    }
+}
+
+#[pymethods]
+impl ScopedRepository {
+    /// The operations `call` takes.
+    #[staticmethod]
+    fn operations() -> Vec<&'static str> {
+        agentstategraph::ops::OPERATIONS.to_vec()
+    }
+
+    /// Run `operation` with `request` (a dict, or None for none) and return
+    /// its result.
+    #[pyo3(signature = (operation, request=None))]
+    fn call(
+        &self,
+        py: Python<'_>,
+        operation: &str,
+        request: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyObject> {
+        let request = match request {
+            Some(r) => py_json(py, r)?,
+            None => serde_json::json!({}),
+        };
+        self.run(py, operation, request)
+    }
+
+    /// The value at `path` on `ref`.
+    #[pyo3(signature = (path="/", r#ref="main"))]
+    fn get(&self, py: Python<'_>, path: &str, r#ref: &str) -> PyResult<PyObject> {
+        self.run(py, "get", serde_json::json!({ "path": path, "ref": r#ref }))
+    }
+
+    /// Write `value` at `path` on `ref`. Returns the commit id.
+    #[pyo3(signature = (path, value, description, r#ref="main", category="checkpoint"))]
+    fn set(
+        &self,
+        py: Python<'_>,
+        path: &str,
+        value: &Bound<'_, PyAny>,
+        description: &str,
+        r#ref: &str,
+        category: &str,
+    ) -> PyResult<String> {
+        let request = serde_json::json!({
+            "path": path, "value": py_json(py, value)?, "description": description,
+            "ref": r#ref, "category": category,
+        });
+        Self::commit_of(py, self.run(py, "set", request)?)
+    }
+
+    /// Remove the value at `path` on `ref`. Returns the commit id.
+    #[pyo3(signature = (path, description, r#ref="main", category="checkpoint"))]
+    fn delete(
+        &self,
+        py: Python<'_>,
+        path: &str,
+        description: &str,
+        r#ref: &str,
+        category: &str,
+    ) -> PyResult<String> {
+        let request = serde_json::json!({
+            "path": path, "description": description, "ref": r#ref, "category": category,
+        });
+        Self::commit_of(py, self.run(py, "delete", request)?)
+    }
+}
+
+#[pymethods]
+impl AgentStateGraph {
+    /// A handle for the caller `context` describes (DESIGN.md Plan F t-012):
+    /// a dict with `agent_id`, and optionally `principal`, `namespace`,
+    /// `session`, `epoch`, `device`, `request_id`, `groups`, `attributes` and
+    /// `delegation`. The host vouches for every field. Raises when the
+    /// context doesn't hold.
+    fn scoped(&self, py: Python<'_>, context: &Bound<'_, PyAny>) -> PyResult<ScopedRepository> {
+        let context = agentstategraph::ops::context_from_json(&py_json(py, context)?)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let handle = self
+            .repo
+            .scoped(context)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(ScopedRepository { handle })
+    }
+}
+
 /// Python module definition.
 #[pymodule]
 fn agentstategraph_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<AgentStateGraph>()?;
+    m.add_class::<ScopedRepository>()?;
+    m.add("ScopedCallError", m.py().get_type::<ScopedCallError>())?;
     m.add_class::<TaskStore>()?;
     m.add_class::<PolicyStore>()?;
     m.add_function(wrap_pyfunction!(exit_codes, m)?)?;

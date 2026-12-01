@@ -28,6 +28,26 @@ internal static partial class NativeMethods
     [DllImport(Lib)]
     internal static extern void agentstategraph_free_string(IntPtr s);
 
+    /* Scoped handles (Plan F t-012) */
+
+    [DllImport(Lib)]
+    internal static extern IntPtr agentstategraph_scoped(
+        IntPtr repo,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string contextJson,
+        out IntPtr errorOut);
+
+    [DllImport(Lib)]
+    internal static extern IntPtr agentstategraph_scoped_call(
+        IntPtr handle,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string operation,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string? requestJson);
+
+    [DllImport(Lib)]
+    internal static extern IntPtr agentstategraph_scoped_operations();
+
+    [DllImport(Lib)]
+    internal static extern void agentstategraph_scoped_free(IntPtr handle);
+
     [DllImport(Lib)]
     internal static extern IntPtr agentstategraph_get(
         IntPtr repo,

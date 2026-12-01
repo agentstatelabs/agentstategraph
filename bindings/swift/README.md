@@ -118,6 +118,17 @@ _ = try tasks.completeTask(plan: "launch", id: t.id,
 try tasks.closePlan("launch", summary: "Release cut")
 ```
 
+## Scoped handles
+
+One caller's handle on a repository (DESIGN.md Plan F t-012). It works in the context's namespace and stamps the context's agent, principal, delegation and device on every commit. `call` runs any operation of the shared set (`ScopedRepository.operations()`); `get`, `set` and `delete` are typed shortcuts. Handles allow every operation, as a plain repository's do: one can read another namespace's commit by id.
+
+```swift
+let team = try asg.scoped(context: CallContext(agentId: "agent/planner", principal: "human/ana", namespace: "team-a"))
+_ = try team.call("init")
+try team.set("/plan", value: ["steps": 3], description: "draft the plan")
+// A failure throws ScopedCallError with a stable code.
+```
+
 ## Memory & threading
 
 - `AgentStateGraph`, `TaskStore`, and `PolicyStore` own native handles.

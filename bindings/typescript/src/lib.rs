@@ -92,6 +92,107 @@ fn err(e: impl std::fmt::Display) -> napi::Error {
     napi::Error::from_reason(format!("{}", e))
 }
 
+/// A scoped call's failure as a JS error: its message starts with the
+/// stable code, then `: `, then what went wrong (such as
+/// `taint_blocked: ...`).
+fn scoped_err(e: agentstategraph::RepoError) -> napi::Error {
+    napi::Error::from_reason(format!("{}: {}", e.code(), e))
+}
+
+/// One caller's handle on a repository (DESIGN.md Plan F t-012), from
+/// `AgentStateGraph.scoped(context)`. It works in the context's namespace and
+/// stamps the context's agent, principal, delegation and device on every
+/// commit. It allows every operation, as a plain repository's handles do.
+///
+/// `call(operation, request)` runs any operation of the shared set
+/// (`ScopedRepository.operations()`); `get`, `set` and `delete` are typed
+/// shortcuts. A failure throws an Error whose message starts with its code.
+#[napi]
+pub struct ScopedRepository {
+    handle: agentstategraph::ScopedRepo,
+}
+
+#[napi]
+impl ScopedRepository {
+    /// The operations `call` takes.
+    #[napi]
+    pub fn operations() -> Vec<String> {
+        agentstategraph::ops::OPERATIONS
+            .iter()
+            .map(|op| op.to_string())
+            .collect()
+    }
+
+    /// Run `operation` with `request` (an object, or nothing) and return its
+    /// result.
+    #[napi]
+    pub fn call(
+        &self,
+        operation: String,
+        request: Option<serde_json::Value>,
+    ) -> napi::Result<serde_json::Value> {
+        let request = request.unwrap_or_else(|| serde_json::json!({}));
+        agentstategraph::ops::call(&self.handle, &operation, &request).map_err(scoped_err)
+    }
+
+    /// The value at `path` (default `/`) on `reference` (default `main`).
+    #[napi]
+    pub fn get(
+        &self,
+        path: Option<String>,
+        reference: Option<String>,
+    ) -> napi::Result<serde_json::Value> {
+        self.call(
+            "get".into(),
+            Some(serde_json::json!({
+                "path": path.unwrap_or_else(|| "/".into()),
+                "ref": reference.unwrap_or_else(|| "main".into()),
+            })),
+        )
+    }
+
+    /// Write `value` at `path`. Returns the commit id.
+    #[napi]
+    pub fn set(
+        &self,
+        path: String,
+        value: serde_json::Value,
+        description: String,
+        reference: Option<String>,
+        category: Option<String>,
+    ) -> napi::Result<String> {
+        let written = self.call(
+            "set".into(),
+            Some(serde_json::json!({
+                "path": path, "value": value, "description": description,
+                "ref": reference.unwrap_or_else(|| "main".into()),
+                "category": category.unwrap_or_else(|| "checkpoint".into()),
+            })),
+        )?;
+        Ok(written["commit"].as_str().unwrap_or_default().to_string())
+    }
+
+    /// Remove the value at `path`. Returns the commit id.
+    #[napi]
+    pub fn delete(
+        &self,
+        path: String,
+        description: String,
+        reference: Option<String>,
+        category: Option<String>,
+    ) -> napi::Result<String> {
+        let written = self.call(
+            "delete".into(),
+            Some(serde_json::json!({
+                "path": path, "description": description,
+                "ref": reference.unwrap_or_else(|| "main".into()),
+                "category": category.unwrap_or_else(|| "checkpoint".into()),
+            })),
+        )?;
+        Ok(written["commit"].as_str().unwrap_or_default().to_string())
+    }
+}
+
 /// AgentStateGraph — AI-native versioned state store.
 #[napi]
 pub struct AgentStateGraph {
@@ -115,6 +216,18 @@ impl AgentStateGraph {
         Ok(Self {
             repo: Arc::new(repo),
         })
+    }
+
+    /// A handle for the caller `context` describes (DESIGN.md Plan F
+    /// t-012): an object with `agent_id`, and optionally `principal`,
+    /// `namespace`, `session`, `epoch`, `device`, `request_id`, `groups`,
+    /// `attributes` and `delegation`. The host vouches for every field.
+    /// Throws when the context doesn't hold.
+    #[napi]
+    pub fn scoped(&self, context: serde_json::Value) -> napi::Result<ScopedRepository> {
+        let context = agentstategraph::ops::context_from_json(&context).map_err(err)?;
+        let handle = self.repo.scoped(context).map_err(err)?;
+        Ok(ScopedRepository { handle })
     }
 
     // -- State operations --

@@ -14,6 +14,7 @@
 typedef void* SgRepo;
 typedef void* SgTaskStore;
 typedef void* SgPolicyStore;
+typedef void* SgScoped;
 
 /* Repository */
 extern SgRepo agentstategraph_new_memory();
@@ -38,6 +39,13 @@ extern char* agentstategraph_repository_capabilities(void);
 extern SgRepo agentstategraph_fork_namespace(SgRepo repo, const char* namespace_name);
 extern char* agentstategraph_repository_call(SgRepo repo, const char* operation,
     const char* request_json);
+
+/* Scoped handles (Plan F t-012): one caller's handle from a JSON context. */
+extern SgScoped agentstategraph_scoped(SgRepo repo, const char* context_json, char** error_out);
+extern char* agentstategraph_scoped_call(SgScoped handle, const char* operation,
+    const char* request_json);
+extern char* agentstategraph_scoped_operations(void);
+extern void agentstategraph_scoped_free(SgScoped handle);
 
 /* TaskStore */
 extern SgTaskStore agentstategraph_taskstore_new(SgRepo repo, const char* prefix, const char* agent_id);

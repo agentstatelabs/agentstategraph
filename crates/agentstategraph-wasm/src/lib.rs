@@ -80,6 +80,27 @@ fn make_opts(
 pub struct WasmAgentStateGraph {
     repo: Arc<Repository>,
     storage: std::sync::Arc<IndexedDbStorage>,
+    /// The namespace each speculation made in one was made in, by handle id:
+    /// the speculation calls take only the id, and a speculation is
+    /// reachable only from its namespace's handles.
+    spec_namespaces: std::sync::Mutex<std::collections::HashMap<u64, String>>,
+}
+
+/// The agent the methods that name a namespace act as.
+const WASM_AGENT: &str = "wasm";
+
+/// Run `$body` with `$r` bound to the handle for namespace `$ns` (DESIGN.md
+/// Plan F t-012), or to the plain repository when `$ns` is `None`.
+macro_rules! in_namespace {
+    ($self:ident, $ns:expr, |$r:ident| $body:expr) => {
+        match $self.handle_in($ns)? {
+            Some($r) => $body,
+            None => {
+                let $r = &*$self.repo;
+                $body
+            }
+        }
+    };
 }
 
 #[wasm_bindgen]
@@ -100,7 +121,60 @@ impl WasmAgentStateGraph {
         Ok(Self {
             repo: Arc::new(repo),
             storage,
+            spec_namespaces: Default::default(),
         })
+    }
+
+    /// The handle a call naming `namespace` acts through: one for the `wasm`
+    /// agent in that namespace, which shares the repository's storage and
+    /// speculations. A namespace used to get a fork of the repository per
+    /// call, and a speculation made in one was lost with the fork.
+    fn handle_in(
+        &self,
+        namespace: Option<String>,
+    ) -> Result<Option<agentstategraph::ScopedRepo>, JsValue> {
+        let Some(name) = namespace else {
+            return Ok(None);
+        };
+        let ns = agentstategraph_core::Namespace::new(&name)
+            .map_err(|e| JsValue::from_str(&format!("Invalid namespace: {}", e)))?;
+        self.repo
+            .scoped(agentstategraph::CallContext::new(WASM_AGENT).with_namespace(ns))
+            .map(Some)
+            .map_err(|e| JsValue::from_str(&format!("{}", e)))
+    }
+
+    /// The namespace speculation `handle_id` was made in, if one.
+    fn spec_namespace(&self, handle_id: u64) -> Option<String> {
+        self.spec_namespaces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&handle_id)
+            .cloned()
+    }
+
+    fn forget_spec(&self, handle_id: u64) {
+        self.spec_namespaces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&handle_id);
+    }
+
+    /// A handle for the caller `context_json` describes (DESIGN.md Plan F
+    /// t-012): a JSON object with `agent_id`, and optionally `principal`,
+    /// `namespace`, `session`, `epoch`, `device`, `request_id`, `groups`,
+    /// `attributes` and `delegation`. The host vouches for every field.
+    /// Throws when the context doesn't hold.
+    pub fn scoped(&self, context_json: &str) -> Result<WasmScopedRepository, JsValue> {
+        let context: serde_json::Value = serde_json::from_str(context_json)
+            .map_err(|e| JsValue::from_str(&format!("JSON error: {}", e)))?;
+        let context = agentstategraph::ops::context_from_json(&context)
+            .map_err(|e| JsValue::from_str(&format!("{}", e)))?;
+        let handle = self
+            .repo
+            .scoped(context)
+            .map_err(|e| JsValue::from_str(&format!("{}", e)))?;
+        Ok(WasmScopedRepository { handle })
     }
 
     /// Load objects from IndexedDB dump. Call on startup.
@@ -169,18 +243,9 @@ impl WasmAgentStateGraph {
         namespace: Option<String>,
     ) -> Result<String, JsValue> {
         let ref_name = reference.unwrap_or_else(|| "main".to_string());
-        let forked;
-        let repo: &agentstategraph::Repository = if let Some(ns_str) = namespace {
-            let ns = agentstategraph_core::Namespace::new(&ns_str)
-                .map_err(|e| JsValue::from_str(&format!("Invalid namespace: {}", e)))?;
-            forked = self.repo.fork_namespace(ns);
-            &forked
-        } else {
-            &self.repo
-        };
-        let val = repo
+        let val = in_namespace!(self, namespace, |repo| repo
             .get_json(&ref_name, path)
-            .map_err(|e| JsValue::from_str(&format!("{}", e)))?;
+            .map_err(|e| JsValue::from_str(&format!("{}", e)))?);
         Ok(serde_json::to_string(&val).unwrap_or_default())
     }
 
@@ -200,18 +265,9 @@ impl WasmAgentStateGraph {
         let value: serde_json::Value = serde_json::from_str(json_value)
             .map_err(|e| JsValue::from_str(&format!("JSON error: {}", e)))?;
         let opts = make_opts(description, category, reasoning, confidence);
-        let forked;
-        let repo: &agentstategraph::Repository = if let Some(ns_str) = namespace {
-            let ns = agentstategraph_core::Namespace::new(&ns_str)
-                .map_err(|e| JsValue::from_str(&format!("Invalid namespace: {}", e)))?;
-            forked = self.repo.fork_namespace(ns);
-            &forked
-        } else {
-            &self.repo
-        };
-        let id = repo
+        let id = in_namespace!(self, namespace, |repo| repo
             .set_json(&ref_name, path, &value, opts)
-            .map_err(|e| JsValue::from_str(&format!("{}", e)))?;
+            .map_err(|e| JsValue::from_str(&format!("{}", e)))?);
         Ok(id.to_string())
     }
 
@@ -226,18 +282,11 @@ impl WasmAgentStateGraph {
     ) -> Result<String, JsValue> {
         let ref_name = reference.unwrap_or_else(|| "main".to_string());
         let opts = make_opts(description, category, None, None);
-        let forked;
-        let repo: &agentstategraph::Repository = if let Some(ns_str) = namespace {
-            let ns = agentstategraph_core::Namespace::new(&ns_str)
-                .map_err(|e| JsValue::from_str(&format!("Invalid namespace: {}", e)))?;
-            forked = self.repo.fork_namespace(ns);
-            &forked
-        } else {
-            &self.repo
-        };
-        let id = repo
+        let id = in_namespace!(self, namespace, |repo| repo
             .delete(&ref_name, path, opts)
-            .map_err(|e| JsValue::from_str(&format!("{}", e)))?;
+            .map_err(|e| JsValue::from_str(
+            &format!("{}", e)
+        ))?);
         Ok(id.to_string())
     }
 
@@ -249,18 +298,9 @@ impl WasmAgentStateGraph {
         namespace: Option<String>,
     ) -> Result<String, JsValue> {
         let from_ref = from.unwrap_or_else(|| "main".to_string());
-        let forked;
-        let repo: &agentstategraph::Repository = if let Some(ns_str) = namespace {
-            let ns = agentstategraph_core::Namespace::new(&ns_str)
-                .map_err(|e| JsValue::from_str(&format!("Invalid namespace: {}", e)))?;
-            forked = self.repo.fork_namespace(ns);
-            &forked
-        } else {
-            &self.repo
-        };
-        let id = repo
+        let id = in_namespace!(self, namespace, |repo| repo
             .branch(name, &from_ref)
-            .map_err(|e| JsValue::from_str(&format!("{}", e)))?;
+            .map_err(|e| JsValue::from_str(&format!("{}", e)))?);
         Ok(id.to_string())
     }
 
@@ -275,18 +315,9 @@ impl WasmAgentStateGraph {
         let target_ref = target.unwrap_or_else(|| "main".to_string());
         let desc = description.unwrap_or_else(|| "merge".to_string());
         let opts = make_opts(&desc, "Merge", None, None);
-        let forked;
-        let repo: &agentstategraph::Repository = if let Some(ns_str) = namespace {
-            let ns = agentstategraph_core::Namespace::new(&ns_str)
-                .map_err(|e| JsValue::from_str(&format!("Invalid namespace: {}", e)))?;
-            forked = self.repo.fork_namespace(ns);
-            &forked
-        } else {
-            &self.repo
-        };
-        let id = repo
+        let id = in_namespace!(self, namespace, |repo| repo
             .merge(source, &target_ref, opts)
-            .map_err(|e| JsValue::from_str(&format!("{}", e)))?;
+            .map_err(|e| JsValue::from_str(&format!("{}", e)))?);
         Ok(id.to_string())
     }
 
@@ -297,18 +328,9 @@ impl WasmAgentStateGraph {
         ref_b: &str,
         namespace: Option<String>,
     ) -> Result<String, JsValue> {
-        let forked;
-        let repo: &agentstategraph::Repository = if let Some(ns_str) = namespace {
-            let ns = agentstategraph_core::Namespace::new(&ns_str)
-                .map_err(|e| JsValue::from_str(&format!("Invalid namespace: {}", e)))?;
-            forked = self.repo.fork_namespace(ns);
-            &forked
-        } else {
-            &self.repo
-        };
-        let ops = repo
+        let ops = in_namespace!(self, namespace, |repo| repo
             .diff(ref_a, ref_b)
-            .map_err(|e| JsValue::from_str(&format!("{}", e)))?;
+            .map_err(|e| JsValue::from_str(&format!("{}", e)))?);
         Ok(serde_json::to_string(&ops).unwrap_or_default())
     }
 
@@ -321,18 +343,9 @@ impl WasmAgentStateGraph {
     ) -> Result<String, JsValue> {
         let ref_name = reference.unwrap_or_else(|| "main".to_string());
         let max = limit.unwrap_or(10) as usize;
-        let forked;
-        let repo: &agentstategraph::Repository = if let Some(ns_str) = namespace {
-            let ns = agentstategraph_core::Namespace::new(&ns_str)
-                .map_err(|e| JsValue::from_str(&format!("Invalid namespace: {}", e)))?;
-            forked = self.repo.fork_namespace(ns);
-            &forked
-        } else {
-            &self.repo
-        };
-        let commits = repo
+        let commits = in_namespace!(self, namespace, |repo| repo
             .log(&ref_name, max)
-            .map_err(|e| JsValue::from_str(&format!("{}", e)))?;
+            .map_err(|e| JsValue::from_str(&format!("{}", e)))?);
         let entries: Vec<serde_json::Value> = commits
             .iter()
             .map(|c| {
@@ -362,18 +375,9 @@ impl WasmAgentStateGraph {
         namespace: Option<String>,
     ) -> Result<String, JsValue> {
         let ref_name = reference.unwrap_or_else(|| "main".to_string());
-        let forked;
-        let repo: &agentstategraph::Repository = if let Some(ns_str) = namespace {
-            let ns = agentstategraph_core::Namespace::new(&ns_str)
-                .map_err(|e| JsValue::from_str(&format!("Invalid namespace: {}", e)))?;
-            forked = self.repo.fork_namespace(ns);
-            &forked
-        } else {
-            &self.repo
-        };
-        let entry = repo
+        let entry = in_namespace!(self, namespace, |repo| repo
             .blame(&ref_name, path)
-            .map_err(|e| JsValue::from_str(&format!("{}", e)))?;
+            .map_err(|e| JsValue::from_str(&format!("{}", e)))?);
         Ok(serde_json::to_string(&entry).unwrap_or_default())
     }
 
@@ -385,28 +389,25 @@ impl WasmAgentStateGraph {
         namespace: Option<String>,
     ) -> Result<u32, JsValue> {
         let from_ref = from.unwrap_or_else(|| "main".to_string());
-        let forked;
-        let repo: &agentstategraph::Repository = if let Some(ns_str) = namespace {
-            let ns = agentstategraph_core::Namespace::new(&ns_str)
-                .map_err(|e| JsValue::from_str(&format!("Invalid namespace: {}", e)))?;
-            forked = self.repo.fork_namespace(ns);
-            &forked
-        } else {
-            &self.repo
-        };
-        let handle = repo
+        let made_in = namespace.clone();
+        let handle = in_namespace!(self, namespace, |repo| repo
             .speculate(&from_ref, label)
-            .map_err(|e| JsValue::from_str(&format!("{}", e)))?;
+            .map_err(|e| JsValue::from_str(&format!("{}", e)))?);
+        if let Some(ns) = made_in {
+            self.spec_namespaces
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(handle.id(), ns);
+        }
         Ok(handle.id() as u32)
     }
 
     /// Get from a speculation.
     pub fn spec_get(&self, handle_id: u32, path: &str) -> Result<String, JsValue> {
         let handle = SpecHandle::from_id(handle_id as u64);
-        let obj = self
-            .repo
+        let obj = in_namespace!(self, self.spec_namespace(handle.id()), |repo| repo
             .spec_get(handle, path)
-            .map_err(|e| JsValue::from_str(&format!("{}", e)))?;
+            .map_err(|e| JsValue::from_str(&format!("{}", e)))?);
         let val = match &obj {
             Object::Atom(a) => match a {
                 agentstategraph_core::Atom::Null => serde_json::Value::Null,
@@ -428,9 +429,9 @@ impl WasmAgentStateGraph {
         let value: serde_json::Value = serde_json::from_str(json_value)
             .map_err(|e| JsValue::from_str(&format!("JSON: {}", e)))?;
         // As JSON: a hand conversion stored objects and arrays as strings.
-        self.repo
+        in_namespace!(self, self.spec_namespace(handle.id()), |repo| repo
             .spec_set_json(handle, path, &value)
-            .map_err(|e| JsValue::from_str(&format!("{}", e)))
+            .map_err(|e| JsValue::from_str(&format!("{}", e))))
     }
 
     /// Commit a speculation.
@@ -444,19 +445,21 @@ impl WasmAgentStateGraph {
     ) -> Result<String, JsValue> {
         let handle = SpecHandle::from_id(handle_id as u64);
         let opts = make_opts(description, category, reasoning, confidence);
-        let id = self
-            .repo
+        let id = in_namespace!(self, self.spec_namespace(handle.id()), |repo| repo
             .commit_speculation(handle, opts)
-            .map_err(|e| JsValue::from_str(&format!("{}", e)))?;
+            .map_err(|e| JsValue::from_str(&format!("{}", e)))?);
+        self.forget_spec(handle.id());
         Ok(id.to_string())
     }
 
     /// Discard a speculation.
     pub fn discard_speculation(&self, handle_id: u32) -> Result<(), JsValue> {
         let handle = SpecHandle::from_id(handle_id as u64);
-        self.repo
+        in_namespace!(self, self.spec_namespace(handle.id()), |repo| repo
             .discard_speculation(handle)
-            .map_err(|e| JsValue::from_str(&format!("{}", e)))
+            .map_err(|e| JsValue::from_str(&format!("{}", e))))?;
+        self.forget_spec(handle.id());
+        Ok(())
     }
 
     /// Create an epoch.
@@ -1858,5 +1861,100 @@ fn step_status_str(s: StepStatus) -> &'static str {
         StepStatus::Applied => "applied",
         StepStatus::Skipped => "skipped",
         StepStatus::Failed => "failed",
+    }
+}
+
+/// One caller's handle on a repository (DESIGN.md Plan F t-012), from
+/// `WasmAgentStateGraph.scoped(context_json)`. It works in the context's
+/// namespace and stamps the context's agent, principal, delegation and
+/// device on every commit. It allows every operation, as a plain
+/// repository's handles do.
+///
+/// `call(operation, request_json)` runs any operation of the shared set
+/// (`WasmScopedRepository.operations()`) and returns its result as JSON;
+/// `get`, `set` and `delete` are typed shortcuts. A failure throws a string
+/// that starts with its stable code, then `: `.
+#[wasm_bindgen]
+pub struct WasmScopedRepository {
+    handle: agentstategraph::ScopedRepo,
+}
+
+impl WasmScopedRepository {
+    fn run(
+        &self,
+        operation: &str,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, JsValue> {
+        agentstategraph::ops::call(&self.handle, operation, &request)
+            .map_err(|e| JsValue::from_str(&format!("{}: {}", e.code(), e)))
+    }
+}
+
+#[wasm_bindgen]
+impl WasmScopedRepository {
+    /// The operations `call` takes, as a JSON list.
+    pub fn operations() -> String {
+        serde_json::to_string(agentstategraph::ops::OPERATIONS).unwrap_or_default()
+    }
+
+    /// Run `operation` with `request_json` (a JSON object, or nothing) and
+    /// return its result as JSON.
+    pub fn call(&self, operation: &str, request_json: Option<String>) -> Result<String, JsValue> {
+        let request = match request_json {
+            Some(text) => serde_json::from_str(&text)
+                .map_err(|e| JsValue::from_str(&format!("invalid_operation: JSON error: {}", e)))?,
+            None => serde_json::json!({}),
+        };
+        Ok(serde_json::to_string(&self.run(operation, request)?).unwrap_or_default())
+    }
+
+    /// The value at `path` on `reference` (default `main`), as JSON.
+    pub fn get(&self, path: &str, reference: Option<String>) -> Result<String, JsValue> {
+        let value = self.run(
+            "get",
+            serde_json::json!({ "path": path, "ref": reference.unwrap_or_else(|| "main".into()) }),
+        )?;
+        Ok(serde_json::to_string(&value).unwrap_or_default())
+    }
+
+    /// Write `json_value` at `path`. Returns the commit id.
+    pub fn set(
+        &self,
+        path: &str,
+        json_value: &str,
+        description: &str,
+        reference: Option<String>,
+        category: Option<String>,
+    ) -> Result<String, JsValue> {
+        let value: serde_json::Value = serde_json::from_str(json_value)
+            .map_err(|e| JsValue::from_str(&format!("invalid_operation: JSON error: {}", e)))?;
+        let written = self.run(
+            "set",
+            serde_json::json!({
+                "path": path, "value": value, "description": description,
+                "ref": reference.unwrap_or_else(|| "main".into()),
+                "category": category.unwrap_or_else(|| "checkpoint".into()),
+            }),
+        )?;
+        Ok(written["commit"].as_str().unwrap_or_default().to_string())
+    }
+
+    /// Remove the value at `path`. Returns the commit id.
+    pub fn delete(
+        &self,
+        path: &str,
+        description: &str,
+        reference: Option<String>,
+        category: Option<String>,
+    ) -> Result<String, JsValue> {
+        let written = self.run(
+            "delete",
+            serde_json::json!({
+                "path": path, "description": description,
+                "ref": reference.unwrap_or_else(|| "main".into()),
+                "category": category.unwrap_or_else(|| "checkpoint".into()),
+            }),
+        )?;
+        Ok(written["commit"].as_str().unwrap_or_default().to_string())
     }
 }

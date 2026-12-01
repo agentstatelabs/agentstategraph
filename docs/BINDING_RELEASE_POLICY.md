@@ -39,7 +39,19 @@ Advanced native operations use three stable C symbols:
 - `agentstategraph_repository_call`
 
 The call takes an operation name and JSON request and returns JSON. Swift adds
-strongly typed models and methods over this ABI. Go and .NET can adopt the same
+strongly typed models and methods over this ABI.
+
+Scoped handles (DESIGN.md Plan F t-012) use four more:
+
+- `agentstategraph_scoped`, which makes one caller's handle from a JSON
+  context and reports a refused context through `error_out`;
+- `agentstategraph_scoped_call`, which runs an operation of the shared set and
+  answers `{"ok": ...}` or `{"error": ..., "code": ...}`;
+- `agentstategraph_scoped_operations` and `agentstategraph_scoped_free`.
+
+The operation set is `agentstategraph::ops` in the core crate, so the C ABI and
+the direct Rust bindings run the same code. Every binding exposes it as
+`scoped(context)` with a generic `call` plus typed `get`, `set` and `delete`. Go and .NET can adopt the same
 contract without adding dozens of one-off exported symbols. Direct Rust
 bindings (Python, TypeScript, and WASM) still implement idiomatic wrappers, but
 must classify the same capability groups.

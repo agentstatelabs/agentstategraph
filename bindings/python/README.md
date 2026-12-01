@@ -21,6 +21,17 @@ asg.set("/name", "my-cluster", "init", category="Checkpoint")
 print(asg.get("/name"))
 ```
 
+## Scoped handles
+
+One caller's handle on a repository (DESIGN.md Plan F t-012). It works in the context's namespace and stamps the context's agent, principal, delegation and device on every commit. `call` runs any operation of the shared set (`ScopedRepository.operations()`); `get`, `set` and `delete` are typed shortcuts. Handles allow every operation, as a plain repository's do: one can read another namespace's commit by id.
+
+```python
+team = asg.scoped({"agent_id": "agent/planner", "principal": "human/ana", "namespace": "team-a"})
+team.call("init")
+team.set("/plan", {"steps": 3}, "draft the plan")
+team.call("log", {"limit": 5})   # a failure raises ScopedCallError(code, message)
+```
+
 ## TaskStore
 
 `TaskStore` is a plans-and-tasks layer on top of an `AgentStateGraph`.
