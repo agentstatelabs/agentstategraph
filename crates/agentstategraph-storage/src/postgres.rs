@@ -329,6 +329,9 @@ mod tls {
 /// namespace reaches (Plan F t-005). An expand: a build that doesn't know
 /// them leaves the sets behind its ref moves, and a scoped read catches them
 /// up.
+/// 9: drops `idx_commits_data_id`, the index on `data -> 'id'`, which nothing
+/// reads now that the walks find parents by primary key. A contract: older
+/// builds walk through it (see [`SCHEMA_COMPATIBLE_FROM`]).
 ///
 /// Several builds can share one database during a rolling deploy, so
 /// migrations expand, then contract. An expand migration only adds (a table,
@@ -337,18 +340,20 @@ mod tls {
 /// migration removes or changes what an older build uses, and ships only once
 /// no build that needs it is still running; it raises
 /// [`SCHEMA_COMPATIBLE_FROM`] to its own version.
-const SCHEMA_VERSION: i32 = 8;
+const SCHEMA_VERSION: i32 = 9;
 
 /// The oldest schema version a build must understand to use a database this
 /// build has set up, stamped as `asg_schema.compatible_from`. A build refuses
 /// a database whose stamp is above its own [`SCHEMA_VERSION`], and uses one
-/// stamped by a newer build otherwise, without migrating it. Version 7's
-/// `exact` columns are what an older build can't use: it would read a row
+/// stamped by a newer build otherwise, without migrating it. Version 9 drops
+/// the index an older build walks history through: each step of its walks
+/// would read all of the tenant's commits, about 150 s for a history of
+/// 100,000 (see [`LIST_COMMITS_DAG_SQL`]). (Before that, version 7's `exact` columns: an older build would read a row
 /// holding U+0000 from `data`, with U+FFFD in its place, and hand back
-/// content that doesn't match its id. (Before that, version 5's tenant
+/// content that doesn't match its id. Before that, version 5's tenant
 /// policy: with row-level security on, a build that doesn't set the tenant on
 /// its connections sees no rows.)
-const SCHEMA_COMPATIBLE_FROM: i32 = 7;
+const SCHEMA_COMPATIBLE_FROM: i32 = 9;
 
 /// Every table, column and index, each `IF NOT EXISTS` so it's safe to re-run
 /// over any earlier schema, plus the version stamp table.
@@ -502,11 +507,10 @@ const SCHEMA_DDL: &str = "
                 -- the commit JSON to the commits holding them, in one
                 -- recursive query. Reading the JSON rather than a separate
                 -- edges table means a commit written by an older binary is
-                -- walkable too. The walks used to look each parent up through
-                -- this index; they go by primary key now (LIST_COMMITS_DAG_SQL
-                -- says why), so nothing reads it.
-                CREATE INDEX IF NOT EXISTS idx_commits_data_id
-                    ON commits USING hash ((data -> 'id'));
+                -- walkable too. Walks looked each parent up through an index
+                -- on `data -> 'id'` until they went by primary key
+                -- (LIST_COMMITS_DAG_SQL says why); version 9 drops it.
+                DROP INDEX IF EXISTS idx_commits_data_id;
 
                 -- The id of the transaction that wrote each commit (version
                 -- 2), which orders commits for the history extractor. Rows
