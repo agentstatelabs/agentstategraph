@@ -94,6 +94,13 @@ fn check_secret_read_guard(path: &str, intent: &Intent) -> Result<(), RepoError>
     Ok(())
 }
 
+/// Where the policy store keeps policies (`agentstategraph-policy`'s
+/// `PolicyStore`, DESIGN.md Plan F t-004). A scoped handle can't change
+/// anything under it: a caller mustn't rewrite the policies an authorizer
+/// judges it by. Policies change through the policy store, which a host runs
+/// on a plain repository.
+pub const POLICIES_PATH: &str = "/policies";
+
 /// Remote-tracking refs start with this: `remotes/<remote>/<ref>` is where
 /// `<ref>` pointed on `<remote>` at the last fetch or push (DESIGN.md Plan G
 /// t-004).
@@ -4032,6 +4039,7 @@ impl Repository {
         // Unreadable reads as absent, which gets the full check.
         let old_head = self.storage.get_ref(&ns, ref_name).ok().flatten();
         self.enforce_epoch_seals(ref_name, old_head.as_ref(), &new_target)?;
+        self.refuse_policy_move(old_head.as_ref(), &new_target)?;
         // Capture the outgoing state root before the ref moves, so the leaf
         // index can be updated with just the delta this write introduces.
         let old_root = old_head
@@ -4062,6 +4070,7 @@ impl Repository {
         refuse_reserved_ref(ref_name)?;
         let ns = self.active_namespace()?;
         self.enforce_epoch_seals(ref_name, Some(&expected), &new_target)?;
+        self.refuse_policy_move(Some(&expected), &new_target)?;
         let old_root = self
             .storage
             .get_commit(&expected)
@@ -4549,6 +4558,65 @@ impl Repository {
         }
     }
 
+    /// For a scoped view, refuse to move a ref from `old_head` to
+    /// `new_target` when their trees differ under [`POLICIES_PATH`]. This
+    /// catches what no new commit carries: a fast-forward merge to a commit
+    /// someone else made, or a ref moved back. Creating a ref changes no
+    /// existing ref's policies, so it passes.
+    fn refuse_policy_move(
+        &self,
+        old_head: Option<&ObjectId>,
+        new_target: &ObjectId,
+    ) -> Result<(), RepoError> {
+        if self.context.is_none() || old_head == Some(new_target) {
+            return Ok(());
+        }
+        let Some(old_head) = old_head else {
+            return Ok(());
+        };
+        let Some(new_commit) = self.storage.get_commit(new_target)? else {
+            return Err(RepoError::CommitNotFound(new_target.short()));
+        };
+        self.refuse_policy_change(&new_commit.state_root, Some(old_head))
+    }
+
+    /// Refuse a scoped view's commit whose tree changes anything under
+    /// [`POLICIES_PATH`] from its first parent's (or from nothing, for a
+    /// commit without one). Every way a handle can change state lands here
+    /// or in [`Self::refuse_policy_move`]: a write at any path, the root's
+    /// included, a delete, a merge, a speculation's commit.
+    fn refuse_policy_change(
+        &self,
+        state_root: &ObjectId,
+        parent: Option<&ObjectId>,
+    ) -> Result<(), RepoError> {
+        let policies =
+            StatePath::parse(POLICIES_PATH).map_err(|e| TreeError::PathNotFound(e.to_string()))?;
+        let subtree = |root: &ObjectId| -> Result<Option<Object>, RepoError> {
+            match tree::tree_get(self.storage.as_ref(), root, &policies) {
+                Ok(obj) => Ok(Some(obj)),
+                Err(
+                    TreeError::PathNotFound(_)
+                    | TreeError::CannotNavigateAtom(_)
+                    | TreeError::TypeMismatch { .. }
+                    | TreeError::IndexOutOfBounds { .. },
+                ) => Ok(None),
+                Err(e) => Err(e.into()),
+            }
+        };
+        let before = match parent {
+            Some(id) => match self.storage.get_commit(id)? {
+                Some(commit) => subtree(&commit.state_root)?,
+                None => None,
+            },
+            None => None,
+        };
+        if subtree(state_root)? != before {
+            return Err(RepoError::ReservedPath(POLICIES_PATH.to_string()));
+        }
+        Ok(())
+    }
+
     /// Create a commit and store it.
     fn create_commit(
         &self,
@@ -4561,6 +4629,7 @@ impl Repository {
         let options = match &self.context {
             Some(ctx) => {
                 ctx.check_delegation(chrono::Utc::now())?;
+                self.refuse_policy_change(&state_root, parents.first())?;
                 ctx.stamp(options)
             }
             None => options,

@@ -32,11 +32,14 @@ the same substrate as everything else.
 
 ## What Policy is NOT
 
-- **Not a hard runtime enforcer.** ASG cannot physically stop a misbehaving
-  agent. A `Deny` decision is a machine-readable boundary that the agent
-  is expected to respect; ignoring it leaves an obvious audit trail.
-  Pair policy with OPA / Cedar / cloud IAM for hard enforcement at the
-  infrastructure layer.
+- **Not a hard runtime enforcer, except for scoped calls.** ASG cannot
+  physically stop a misbehaving agent. A `Deny` decision is a
+  machine-readable boundary that the agent is expected to respect;
+  ignoring it leaves an obvious audit trail. Pair policy with OPA / Cedar /
+  cloud IAM for hard enforcement at the infrastructure layer. The one
+  exception: a host that serves callers through scoped handles can guard
+  its repository with a `PolicyAuthorizer`, and then the policies decide
+  every call (see [Enforcing policies on scoped calls](#enforcing-policies-on-scoped-calls)).
 - **Not a Rego clone.** The selector grammar is deliberately small
   (key-value comparisons + boolean combinators). Complex rules reference
   external policy engines; don't try to reinvent them inside ASG.
@@ -274,6 +277,77 @@ The value is:
 Name this upfront. Overselling "stops rogue AI agents" fails the first
 time anyone tries to verify it.
 
+## Enforcing policies on scoped calls
+
+A host that serves many callers from one process gives each a scoped
+handle (`Repository::scoped`, DESIGN.md Plan F). Guarding the repository
+with a `PolicyAuthorizer` makes the policy store decide every call made
+through a handle, before it runs:
+
+```rust
+let mut evaluators = ExternalEvaluatorRegistry::new();
+evaluators.register(Arc::new(CedarEvaluator::new()));
+let policies = PolicyStore::new(Arc::clone(&plain), "/policies", "host")
+    .with_external_evaluators(Arc::new(evaluators));
+let guarded = Repository::from_shared(storage)
+    .guarded(Arc::new(PolicyAuthorizer::new(policies, "main")));
+let handle = guarded.scoped(
+    CallContext::new("agent/a")
+        .with_principal("human/alice")
+        .with_groups(["team-a"])
+        .with_attribute("role", json!("editor"))
+        .with_namespace(Namespace::new("team-a")?),
+)?;
+```
+
+- **What's evaluated.** The ratified, active policies on the ref the
+  authorizer names, read once per commit of that ref. The action is the
+  call's: `read`, `write`, `speculate`, `branch`, `merge`, `delete_ref`,
+  `epoch`, `taint`, `reminder`, `session`, `admin` or `read_across`. The
+  situation has `namespace`, plus `ref`, `path` and `id` when the call
+  names them, so a selector like `{ "kind": "eq", "key": "namespace",
+  "value": "team-a" }` scopes a policy to one namespace.
+- **Decisions.** Allow allows. Deny refuses, naming the policy. A
+  `require_approval` refuses, naming the approvers: an authorizer can't
+  wait. No matching policy refuses, unless the authorizer is built with
+  `allow_when_no_policy_matches()`.
+- **Failing closed.** If the policies can't be read, the call is refused.
+  So is a call that an external engine fails to evaluate: an advisory
+  `evaluate` skips such a policy, but it may be the one that forbids.
+- **Policies can't be rewritten by the callers they govern.** A handle
+  can't change anything under `/policies`, by any write, merge or
+  speculation, whatever its intent. Policies change through the
+  `PolicyStore`, which the host runs on a plain repository.
+
+### Cedar
+
+`agentstategraph-policy-cedar`'s `CedarEvaluator` evaluates Cedar
+in-process with the `cedar-policy` crate. Each policy text is parsed once
+and kept. For a scoped call, a Cedar policy sees:
+
+- **principal** `Agent::"<agent id>"`, with the context's attributes (and
+  `device`), in `Principal::"<principal id>"`, which is in a
+  `Group::"<name>"` per group;
+- **action** `Action::"<action>"`;
+- **resource** `Situation::"default"`;
+- **context** `{ "situation": { "namespace": ..., "ref": ..., "path": ...,
+  "id": ... } }`. Only `namespace` is always there: test the others with
+  `has`.
+
+```cedar
+@id("members")
+permit(principal in Group::"team-a", action, resource)
+    when { context.situation.namespace == "team-a" };
+@id("admins-only")
+forbid(principal, action == Action::"admin", resource)
+    unless { principal in Group::"admins" };
+```
+
+When no `permit` applies, the Cedar policy has no say
+(`NoPolicyMatch`), and other policies decide. A `forbid` that errors (it
+reads an attribute the principal lacks, say) fails the evaluation, which
+refuses the call. A `permit` that errors is skipped, as Cedar skips it.
+
 ## 0.7.5 — Advanced policy
 
 Three independent features landed in 0.7.5-beta.1. Each composes with
@@ -335,8 +409,9 @@ Escape-hatch for Rego / Cedar / WASM policy engines. See
 - Runner crates (each opt-in):
   - `agentstategraph-policy-wasm` — wasmtime host, documented ABI
   - `agentstategraph-policy-rego` — subprocess `opa eval`
-  - `agentstategraph-policy-cedar` — subprocess `cedar` CLI (stub in
-    0.7.5-beta.1; concrete wiring TBD)
+  - `agentstategraph-policy-cedar` — Cedar evaluated in-process (see
+    [Cedar](#cedar)); the old `cedar` CLI runner is still there, deprecated,
+    as `CedarEvaluator::new_with_path`
 - Server builders: `with_external_evaluator(Arc<dyn
   ExternalEvaluator>)`, plus feature-gated convenience helpers
   `with_wasm_evaluator()`, `with_rego_evaluator()`,

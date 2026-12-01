@@ -1,10 +1,13 @@
-//! Smoke tests for the [`CedarEvaluator`] subprocess runner.
+//! Smoke tests for the [`CedarEvaluator`] subprocess runner, deprecated
+//! since Cedar is evaluated in-process (DESIGN.md Plan F t-004).
 //!
 //! These cover the error paths that don't require a working `cedar`
 //! binary on $PATH: commit_ref source rejection, missing-binary
-//! handling, and the kind tag. The happy-path / real-subprocess
-//! tests live in the crate's unit tests and are gated behind a
-//! `requires_cedar!()` skip.
+//! handling, and the kind tag. The in-process evaluator's tests are the
+//! crate's unit tests and `tests/authorizer.rs`.
+
+// The runner under test is the deprecated one.
+#![allow(deprecated)]
 
 use agentstategraph_policy::external::{ExternalError, ExternalEvaluator};
 use agentstategraph_policy::selector::Situation;

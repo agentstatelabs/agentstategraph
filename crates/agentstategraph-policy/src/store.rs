@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use agentstategraph::{CallContext, CommitOptions, RepoError, Repository};
-use agentstategraph_core::IntentCategory;
+use agentstategraph_core::{IntentCategory, ObjectId};
 use chrono::Utc;
 
 use crate::error::PolicyError;
@@ -666,6 +666,76 @@ impl PolicyStore {
     }
 
     // -----------------------------------------------------------------
+    // Authorization (DESIGN.md Plan F t-004)
+    // -----------------------------------------------------------------
+
+    /// The commit `ref_name` is at: what [`Self::list_at`] reads, and what
+    /// a cache of the policies is keyed by.
+    pub fn head(&self, ref_name: &str) -> Result<ObjectId, PolicyError> {
+        Ok(self.repo.head(ref_name)?)
+    }
+
+    /// Every policy at `commit`, ratified or not, whatever its tenant, as
+    /// [`Self::list`] lists them on a ref. Read at one commit, so the list
+    /// matches the commit exactly.
+    pub fn list_at(&self, commit: &ObjectId) -> Result<Vec<Policy>, PolicyError> {
+        self.list_scoped(&commit.to_string(), None, None)
+    }
+
+    /// Evaluate `action` in `situation` for `caller`, an authorization
+    /// decision (Plan F t-004): [`Self::evaluate_scoped`] over the policies
+    /// on `ref_name`, except that
+    /// - external engines get the caller's whole context (its principal,
+    ///   groups and attributes), through
+    ///   [`ExternalEvaluator::evaluate_as`](crate::ExternalEvaluator::evaluate_as);
+    /// - an external engine that fails denies, instead of having its policy
+    ///   skipped.
+    pub fn evaluate_as(
+        &self,
+        ref_name: &str,
+        situation: &Situation,
+        action: &str,
+        caller: &CallContext,
+        tenant_filter: Option<&str>,
+    ) -> Result<Decision, PolicyError> {
+        let policies = self.list_at(&self.head(ref_name)?)?;
+        Ok(self.evaluate_policies_as(&policies, situation, action, caller, tenant_filter))
+    }
+
+    /// [`Self::evaluate_as`] over `policies` already read (from
+    /// [`Self::list_at`]), so a caller can keep them between evaluations.
+    /// Which of them apply is decided here, as [`Self::active_scoped`] and
+    /// [`Self::policies_for_situation_scoped`] decide: ratified, active now,
+    /// signed if the store requires it, of the tenant, and matching the
+    /// situation.
+    pub fn evaluate_policies_as(
+        &self,
+        policies: &[Policy],
+        situation: &Situation,
+        action: &str,
+        caller: &CallContext,
+        tenant_filter: Option<&str>,
+    ) -> Decision {
+        let decided = evaluation(evaluation_span!("asg.policy.authorize"), || {
+            let now = Utc::now();
+            let matched: Vec<Policy> = policies
+                .iter()
+                .filter(|p| tenant_matches(p, tenant_filter))
+                .filter(|p| p.is_currently_active(now))
+                .filter(|p| self.signature_passes(p))
+                .filter(|p| p.situation_selector.matches(situation))
+                .cloned()
+                .collect();
+            let (locals, externals) = self.partition_for_dispatch(&matched);
+            let external_decisions =
+                self.run_externals_for(&externals, situation, action, Caller::Authorizing(caller));
+            let local_decision = evaluator::evaluate_matched(&locals, action, &caller.agent_id);
+            Ok(combine_decisions(external_decisions, local_decision))
+        });
+        decided.unwrap_or(Decision::NoPolicyMatch)
+    }
+
+    // -----------------------------------------------------------------
     // External-evaluator dispatch helpers (0.7.5 §4a)
     // -----------------------------------------------------------------
 
@@ -717,6 +787,22 @@ impl PolicyStore {
         action: &str,
         agent_id: &str,
     ) -> Vec<Decision> {
+        self.run_externals_for(policies, situation, action, Caller::Agent(agent_id))
+    }
+
+    /// [`Self::run_externals`] for `caller`. For [`Caller::Authorizing`], a
+    /// runner gets the whole context ([`ExternalEvaluator::evaluate_as`]),
+    /// and one that fails denies, rather than having its policy skipped: a
+    /// policy that can't be evaluated may be the one that forbids.
+    ///
+    /// [`ExternalEvaluator::evaluate_as`]: crate::ExternalEvaluator::evaluate_as
+    fn run_externals_for(
+        &self,
+        policies: &[&Policy],
+        situation: &Situation,
+        action: &str,
+        caller: Caller<'_>,
+    ) -> Vec<Decision> {
         let Some(registry) = self.external_evaluators.as_ref() else {
             return Vec::new();
         };
@@ -732,7 +818,11 @@ impl PolicyStore {
             let kind = runner.kind();
             let span = evaluation_span!("asg.policy.external", asg.policy.evaluator = kind);
             let _entered = span.enter();
-            match runner.evaluate(source, situation, action, agent_id) {
+            let decided = match caller {
+                Caller::Agent(agent_id) => runner.evaluate(source, situation, action, agent_id),
+                Caller::Authorizing(ctx) => runner.evaluate_as(source, situation, action, ctx),
+            };
+            match decided {
                 Ok(d) => {
                     span.record("asg.policy.decision", d.kind());
                     out.push(d);
@@ -749,6 +839,19 @@ impl PolicyStore {
                         "error.type" => e.code()
                     )
                     .increment(1);
+                    if let Caller::Authorizing(_) = caller {
+                        tracing::warn!(
+                            asg.policy.evaluator = kind,
+                            asg.policy.id = %p.handle(),
+                            error.type = e.code(),
+                            "an external policy evaluator failed, so its policy denies"
+                        );
+                        out.push(Decision::Deny {
+                            matched_policy: p.handle(),
+                            reason: format!("its {kind} evaluator failed ({})", e.code()),
+                        });
+                        continue;
+                    }
                     tracing::warn!(
                         asg.policy.evaluator = kind,
                         asg.policy.id = %p.handle(),
@@ -828,6 +931,16 @@ impl PolicyStore {
     ) -> CommitOptions {
         self.context.commit_options(category, description)
     }
+}
+
+/// Who an external engine is asked about.
+#[derive(Clone, Copy)]
+enum Caller<'a> {
+    /// An agent id alone, for an advisory evaluation: an engine that fails
+    /// has its policy skipped.
+    Agent(&'a str),
+    /// A verified caller, for an authorization: an engine that fails denies.
+    Authorizing(&'a CallContext),
 }
 
 fn is_path_not_found(e: &agentstategraph::RepoError) -> bool {

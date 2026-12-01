@@ -37,7 +37,9 @@
 //! [`agentstategraph_storage::RefStore::namespace_index_supported`]); one
 //! elsewhere in the store needs [`Action::ReadAcross`], and refused, reads as
 //! not found. The control refs (`_control…`), which hold every namespace's
-//! records, can't be named at all. Epochs and sessions are the namespace's
+//! records, can't be named at all. Nothing under `/policies` can be changed
+//! by any write, merge or speculation (t-004): the policies an authorizer
+//! judges a caller by change only through the policy store. Epochs and sessions are the namespace's
 //! own, and the history report covers only commits attributed to it.
 //!
 //! What it doesn't do yet: keep another namespace's taints and reminders out

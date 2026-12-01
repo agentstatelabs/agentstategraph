@@ -220,7 +220,7 @@ AgentStateGraph/
 │   ├── agentstategraph-policy/   # Authorization + cost-of-change gating with fallback actions
 │   ├── agentstategraph-policy-sign/ # Ed25519 signing for policy ratification (Rust + MCP server; not yet exposed through the C ABI)
 │   ├── agentstategraph-policy-rego/ # OPA/Rego external evaluator
-│   ├── agentstategraph-policy-cedar/# Cedar external evaluator (shells to the `cedar` CLI)
+│   ├── agentstategraph-policy-cedar/# Cedar external evaluator (in-process, via the cedar-policy crate)
 │   ├── agentstategraph-policy-wasm/ # WASM host runner for policy evaluation (wasmtime)
 │   ├── agentstategraph-taint/    # Taint/quarantine/watch mark-and-sweep primitive
 │   ├── agentstategraph-migrate/  # Schema-evolution framework + migration registry
