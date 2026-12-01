@@ -15,10 +15,13 @@
 //! let mut repo = Repository::new(Box::new(storage));
 //! ```
 
+#[cfg(feature = "async")]
+pub mod async_repo;
 pub mod authz;
 pub mod context;
 pub mod control;
 pub mod control_repo;
+mod generations;
 pub mod ops;
 pub mod repo;
 pub mod scoped;
@@ -37,6 +40,8 @@ pub use agentstategraph_storage as storage;
 
 // Re-export primary types
 pub use agentstategraph_storage::CommitTrace;
+#[cfg(feature = "async")]
+pub use async_repo::{AsyncRepository, AsyncScopedRepo};
 pub use authz::{
     Action, AllowAll, AuditError, AuditEvent, AuditMode, AuditOutcome, AuditSink, Authorizer,
     Decision, DenyAll, GuardedRepository, MemoryAuditSink, NoAudit, Target,

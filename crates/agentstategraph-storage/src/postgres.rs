@@ -336,6 +336,9 @@ mod tls {
 /// namespace rather than per tenant (Plan F t-011). An expand: a version 9
 /// build ignores the column and makes store-wide taints and reminders, which
 /// the index still keeps one of per `(path, name, kind)`.
+/// 11: `commit_generations`, `epoch_sealed_commits` and
+/// `epoch_sealed_indexed` (Plan F t-006). An expand: an older build ignores
+/// them, and an epoch it seals is indexed when the index is next asked.
 ///
 /// Several builds can share one database during a rolling deploy, so
 /// migrations expand, then contract. An expand migration only adds (a table,
@@ -344,7 +347,7 @@ mod tls {
 /// migration removes or changes what an older build uses, and ships only once
 /// no build that needs it is still running; it raises
 /// [`SCHEMA_COMPATIBLE_FROM`] to its own version.
-const SCHEMA_VERSION: i32 = 10;
+const SCHEMA_VERSION: i32 = 11;
 
 /// The oldest schema version a build must understand to use a database this
 /// build has set up, stamped as `asg_schema.compatible_from`. A build refuses
@@ -675,6 +678,28 @@ const SCHEMA_DDL: &str = "
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_taints_unique_active
                     ON taints(tenant_id, (COALESCE(namespace, '')), path, name, kind)
                     WHERE resolved_at IS NULL;
+
+                -- Commit generations, and which epochs seal each commit
+                -- (version 11, Plan F t-006). Derived and rebuildable: see
+                -- CommitStore::commit_generations_supported and
+                -- EpochStore::sealed_index_supported.
+                CREATE TABLE IF NOT EXISTS commit_generations (
+                    tenant_id  TEXT NOT NULL,
+                    commit_id  BYTEA NOT NULL,
+                    generation BIGINT NOT NULL,
+                    PRIMARY KEY (tenant_id, commit_id)
+                );
+                CREATE TABLE IF NOT EXISTS epoch_sealed_commits (
+                    tenant_id TEXT NOT NULL,
+                    commit_id BYTEA NOT NULL,
+                    epoch_id  TEXT NOT NULL,
+                    PRIMARY KEY (tenant_id, commit_id, epoch_id)
+                );
+                CREATE TABLE IF NOT EXISTS epoch_sealed_indexed (
+                    tenant_id TEXT NOT NULL,
+                    epoch_id  TEXT NOT NULL,
+                    PRIMARY KEY (tenant_id, epoch_id)
+                );
 ";
 
 /// The session setting that names the tenant a connection works for. Every
@@ -712,6 +737,9 @@ pub const TENANT_TABLES: &[&str] = &[
     "asg_history_milestone",
     "namespace_commits",
     "namespace_commits_built",
+    "commit_generations",
+    "epoch_sealed_commits",
+    "epoch_sealed_indexed",
 ];
 
 /// Add the tenant policy ([`TENANT_POLICY`]) to `table` in the current schema,
@@ -1585,6 +1613,26 @@ mod keyed {
 
     /// Which of the commit ids in `$3` tenant `$1`'s index of namespace `$2`
     /// holds.
+    /// The stored generations of tenant `$1`'s commits with the ids in `$2`.
+    pub(super) const GET_GENERATIONS: &str = "SELECT g.commit_id, g.generation
+         FROM unnest($2::bytea[]) AS wanted(id)
+         CROSS JOIN LATERAL (
+             SELECT commit_id, generation FROM commit_generations
+             WHERE tenant_id = (SELECT $1::text) AND commit_id = wanted.id
+             LIMIT 1
+         ) g";
+
+    /// The epochs whose sealed sets hold tenant `$1`'s commits with the ids
+    /// in `$2`. A commit can be in several, so the lookup is kept out of the
+    /// join with `OFFSET 0` rather than `LIMIT 1`.
+    pub(super) const SEALED_EPOCHS_OF: &str = "SELECT s.commit_id, s.epoch_id
+         FROM unnest($2::bytea[]) AS wanted(id)
+         CROSS JOIN LATERAL (
+             SELECT commit_id, epoch_id FROM epoch_sealed_commits
+             WHERE tenant_id = (SELECT $1::text) AND commit_id = wanted.id
+             OFFSET 0
+         ) s";
+
     pub(super) const NAMESPACE_INDEX_HAS: &str = "SELECT n.commit_id
          FROM unnest($3::bytea[]) AS wanted(id)
          CROSS JOIN LATERAL (
@@ -2259,6 +2307,60 @@ impl CommitStore for PostgresStorage {
                 }
             }
             Ok(ids)
+        })
+    }
+
+    fn commit_generations_supported(&self) -> bool {
+        true
+    }
+
+    fn commit_generations(&self, ids: &[ObjectId]) -> Result<Vec<Option<u64>>, StorageError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let wanted: Vec<&[u8]> = ids.iter().map(|id| id.as_bytes().as_slice()).collect();
+        let found: std::collections::HashMap<Vec<u8>, u64> = self.block_on(async {
+            let client = self.client().await?;
+            let rows = client
+                .query(keyed::GET_GENERATIONS, &[&self.tenant_id, &wanted])
+                .await
+                .map_err(|e| StorageError::Backend(format!("read generations: {e}")))?;
+            Ok::<_, StorageError>(
+                rows.iter()
+                    .map(|r| (r.get::<_, Vec<u8>>(0), r.get::<_, i64>(1) as u64))
+                    .collect(),
+            )
+        })?;
+        Ok(ids
+            .iter()
+            .map(|id| found.get(id.as_bytes().as_slice()).copied())
+            .collect())
+    }
+
+    fn set_commit_generations(&self, entries: &[(ObjectId, u64)]) -> Result<(), StorageError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        self.block_on(async {
+            let client = self.client().await?;
+            for chunk in entries.chunks(10_000) {
+                let ids: Vec<&[u8]> = chunk
+                    .iter()
+                    .map(|(id, _)| id.as_bytes().as_slice())
+                    .collect();
+                let generations: Vec<i64> = chunk.iter().map(|(_, g)| *g as i64).collect();
+                client
+                    .execute(
+                        "INSERT INTO commit_generations (tenant_id, commit_id, generation)
+                         SELECT $1, c, g FROM unnest($2::BYTEA[], $3::BIGINT[]) AS t(c, g)
+                         ON CONFLICT (tenant_id, commit_id)
+                         DO UPDATE SET generation = EXCLUDED.generation",
+                        &[&self.tenant_id, &ids, &generations],
+                    )
+                    .await
+                    .map_err(|e| StorageError::Backend(format!("write generations: {e}")))?;
+            }
+            Ok(())
         })
     }
 
@@ -4199,6 +4301,80 @@ impl EpochStore for PostgresStorage {
         })
     }
 
+    fn sealed_index_supported(&self) -> bool {
+        true
+    }
+
+    /// Indexes any sealed epoch not yet indexed (sealed since the last call,
+    /// perhaps by an older build), then looks each commit up.
+    fn sealed_epochs_of(
+        &self,
+        commits: &[ObjectId],
+    ) -> Result<Vec<(ObjectId, String)>, StorageError> {
+        self.block_on(async {
+            let mut client = self.client().await?;
+            let tx = client
+                .transaction()
+                .await
+                .map_err(|e| StorageError::Backend(format!("begin sealed index: {e}")))?;
+            let unindexed = tx
+                .query(
+                    "SELECT e.id, e.sealed_commits FROM epochs e
+                     WHERE e.tenant_id = $1 AND e.status IN ('Sealed', 'Archived')
+                       AND NOT EXISTS (
+                           SELECT 1 FROM epoch_sealed_indexed i
+                           WHERE i.tenant_id = e.tenant_id AND i.epoch_id = e.id
+                       )",
+                    &[&self.tenant_id],
+                )
+                .await
+                .map_err(|e| StorageError::Backend(format!("unindexed epochs: {e}")))?;
+            for row in &unindexed {
+                let epoch: String = row.get(0);
+                let sealed: Vec<ObjectId> = serde_json::from_str(&row.get::<_, String>(1))
+                    .map_err(|e| StorageError::Serialization(format!("sealed_commits: {e}")))?;
+                for chunk in sealed.chunks(10_000) {
+                    let ids: Vec<&[u8]> = chunk.iter().map(|id| id.as_bytes().as_slice()).collect();
+                    tx.execute(
+                        "INSERT INTO epoch_sealed_commits (tenant_id, commit_id, epoch_id)
+                         SELECT $1, c, $3 FROM unnest($2::BYTEA[]) AS t(c)
+                         ON CONFLICT DO NOTHING",
+                        &[&self.tenant_id, &ids, &epoch],
+                    )
+                    .await
+                    .map_err(|e| StorageError::Backend(format!("index sealed commits: {e}")))?;
+                }
+                tx.execute(
+                    "INSERT INTO epoch_sealed_indexed (tenant_id, epoch_id)
+                     VALUES ($1, $2) ON CONFLICT DO NOTHING",
+                    &[&self.tenant_id, &epoch],
+                )
+                .await
+                .map_err(|e| StorageError::Backend(format!("mark epoch indexed: {e}")))?;
+            }
+            let mut found = Vec::new();
+            if !commits.is_empty() {
+                let wanted: Vec<&[u8]> =
+                    commits.iter().map(|id| id.as_bytes().as_slice()).collect();
+                let rows = tx
+                    .query(keyed::SEALED_EPOCHS_OF, &[&self.tenant_id, &wanted])
+                    .await
+                    .map_err(|e| StorageError::Backend(format!("sealed lookup: {e}")))?;
+                for row in rows {
+                    let bytes: Vec<u8> = row.get(0);
+                    let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice()) else {
+                        continue;
+                    };
+                    found.push((ObjectId::from_bytes(arr), row.get::<_, String>(1)));
+                }
+            }
+            tx.commit()
+                .await
+                .map_err(|e| StorageError::Backend(format!("commit sealed index: {e}")))?;
+            Ok(found)
+        })
+    }
+
     fn set_commit_epoch(&self, commit_id: &ObjectId, epoch_id: &str) -> Result<(), StorageError> {
         self.block_on(async {
             let mut client = self.client().await?;
@@ -5657,6 +5833,12 @@ mod tests {
              SELECT '{tenant}', 'reminder ' || i, 't', 'i', now()::text, 'agent/' || i % 5,
                     now()::text, CASE WHEN i % 4 = 0 THEN 'pending' ELSE 'done' END, i % 5
              FROM generate_series(1, 2000) i;
+             INSERT INTO commit_generations (tenant_id, commit_id, generation)
+             SELECT '{tenant}', sha256(('{tenant} c' || i)::bytea), i
+             FROM generate_series(1, 2000) i;
+             INSERT INTO epoch_sealed_commits (tenant_id, commit_id, epoch_id)
+             SELECT '{tenant}', sha256(('{tenant} c' || i)::bytea), 'epoch ' || i % 50
+             FROM generate_series(1, 2000) i;
              INSERT INTO asg_history_cursor (tenant_id, xid, commit_id, folded)
              VALUES ('{tenant}', {first_xid} + 1000, sha256('{tenant} c1000'::bytea), 1000);"
         )
@@ -5738,6 +5920,18 @@ mod tests {
                     "namespace_commits",
                     "commit_id",
                     [t, "'default'", commits]
+                ),
+                case!(
+                    GET_GENERATIONS,
+                    "commit_generations",
+                    "commit_id",
+                    [t, commits]
+                ),
+                case!(
+                    SEALED_EPOCHS_OF,
+                    "epoch_sealed_commits",
+                    "commit_id",
+                    [t, commits]
                 ),
                 case!(
                     DELETE_LEAVES,

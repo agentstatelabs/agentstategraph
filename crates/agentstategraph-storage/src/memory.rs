@@ -46,6 +46,12 @@ pub struct MemoryStorage {
     /// Each namespace's commit set (Plan F t-005), or `None` for a store
     /// made without the index.
     namespace_commits: Option<RwLock<HashMap<String, NamespaceSet>>>,
+    /// Commit generations (Plan F t-006), or `None` for a store made without
+    /// them.
+    generations: Option<RwLock<HashMap<ObjectId, u64>>>,
+    /// Whether this store answers [`EpochStore::sealed_epochs_of`] (from its
+    /// epochs, which it holds in memory anyway).
+    sealed_index: bool,
 }
 
 /// One namespace's commits, and whether the set has been built.
@@ -72,6 +78,19 @@ impl MemoryStorage {
             taints: RwLock::new(Vec::new()),
             reminders: MemoryReminderStore::new(),
             namespace_commits: Some(RwLock::new(HashMap::new())),
+            generations: Some(RwLock::new(HashMap::new())),
+            sealed_index: true,
+        }
+    }
+
+    /// A store that keeps neither commit generations nor the sealed-commit
+    /// index (Plan F t-006), as a backend without them behaves: merge bases
+    /// and seal checks walk whole histories.
+    pub fn without_host_indexes() -> Self {
+        Self {
+            generations: None,
+            sealed_index: false,
+            ..Self::new()
         }
     }
 
@@ -209,6 +228,31 @@ impl CommitStore for MemoryStorage {
             .read()
             .map_err(|e| StorageError::Backend(e.to_string()))?;
         Ok(store.keys().copied().collect())
+    }
+
+    fn commit_generations_supported(&self) -> bool {
+        self.generations.is_some()
+    }
+
+    fn commit_generations(&self, ids: &[ObjectId]) -> Result<Vec<Option<u64>>, StorageError> {
+        let Some(generations) = &self.generations else {
+            return Ok(vec![None; ids.len()]);
+        };
+        let generations = generations
+            .read()
+            .map_err(|e| StorageError::Backend(e.to_string()))?;
+        Ok(ids.iter().map(|id| generations.get(id).copied()).collect())
+    }
+
+    fn set_commit_generations(&self, entries: &[(ObjectId, u64)]) -> Result<(), StorageError> {
+        let Some(generations) = &self.generations else {
+            return Ok(());
+        };
+        generations
+            .write()
+            .map_err(|e| StorageError::Backend(e.to_string()))?
+            .extend(entries.iter().copied());
+        Ok(())
     }
 
     fn list_commits(&self, from: &ObjectId, limit: usize) -> Result<Vec<Commit>, StorageError> {
@@ -634,6 +678,37 @@ impl EpochStore for MemoryStorage {
         }
         epoch.status = EpochStatus::Archived;
         Ok(())
+    }
+
+    fn sealed_index_supported(&self) -> bool {
+        self.sealed_index
+    }
+
+    fn sealed_epochs_of(
+        &self,
+        commits: &[ObjectId],
+    ) -> Result<Vec<(ObjectId, String)>, StorageError> {
+        if !self.sealed_index {
+            return Err(StorageError::Backend(
+                "this store doesn't keep the sealed-commit index".into(),
+            ));
+        }
+        let wanted: HashSet<&ObjectId> = commits.iter().collect();
+        let epochs = self
+            .epochs
+            .read()
+            .map_err(|e| StorageError::Backend(e.to_string()))?;
+        Ok(epochs
+            .iter()
+            .filter(|e| matches!(e.status, EpochStatus::Sealed | EpochStatus::Archived))
+            .flat_map(|e| {
+                e.sealed_commits
+                    .iter()
+                    .filter(|c| wanted.contains(c))
+                    .map(|c| (*c, e.id.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .collect())
     }
 
     fn set_commit_epoch(&self, commit_id: &ObjectId, epoch_id: &str) -> Result<(), StorageError> {

@@ -139,6 +139,8 @@ test:
     # `providers` and `sync-client` features.
     - cargo test --locked -p agentstategraph-mcp --features providers,sync-client --test asd_proxy --test sync_routes
     - cargo test --workspace --locked --exclude agentstategraph-python
+    # AsyncRepository is behind the off-by-default `async` feature.
+    - cargo test --locked -p agentstategraph --features async --test async_repo
     # Postgres TLS is opt-in (postgres-tls); compile and unit-test it too.
     - cargo test --locked -p agentstategraph-storage --features postgres-tls,memory --lib
     # The tests exclude the Python extension, so build it here (it used to

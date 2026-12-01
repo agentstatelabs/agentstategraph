@@ -929,6 +929,47 @@ binding).
   a fork per call, and the binding remembers each namespaced speculation's
   namespace by handle id, so the speculation calls find it.
 
+*Then (t-006): host performance.* Measured first, at 100,000 commits
+(`tests/host_perf_bench.rs`, run by hand): a merge base of two short
+branches took 0.66 s on SQLite and 14.8 s on Postgres, and the seal check
+for a one-commit rewind of `main` 0.59 s and 15.1 s. Both read the whole
+history, a commit at a time. Decided 2026-12-01: all three parts in one
+change, generations in a stored derived table, and a sealed-commit index.
+- **Generations.** A commit's generation is its longest path back to a
+  root, as the merge-base search always counted it. The storage keeps them
+  in a derived table (SQLite schema 4, Postgres 11), filled when first
+  needed: a walk down to the nearest stored ones, or, past 512 commits, one
+  bulk walk (`list_commits_dag`). A commit above one the store doesn't hold
+  gets none stored, since the missing history could raise it. Commit writes
+  pay nothing. A store whose sweep holds SQLite's write lock skips the
+  write: the sweep asks for merge bases while it holds it.
+- **The merge base** is the first commit a walk in generation order reaches
+  from both sides: every descendant has a higher generation, so a commit's
+  flags are final when it's taken. It's the common ancestor with the
+  highest generation, the larger id breaking a tie, which is what the full
+  search picked. A backend without generations keeps the full search.
+- **The seal check for a rewind** walks from the old and new heads in the
+  same order, collecting what only the old head reaches, and stops once
+  everything left is reachable from the new head. It looks those commits up
+  in the sealed-commit index (`epoch_sealed_commits`). Rather than writing
+  the index at seal time, a lookup first indexes every sealed epoch without
+  an `epoch_sealed_indexed` marker, so an epoch an older build sealed is
+  never missed, and an existing store needs no backfill. A sealed commit the
+  old head didn't reach was orphaned earlier, so this move isn't refused for
+  it. A move with no old head, or a backend without the two tables, keeps
+  the full check.
+- **Bulk reachability.** Sealing and the full check now walk the history in
+  one query, keeping the ids of commits the store doesn't hold as before,
+  so a seal's set and hash are unchanged.
+- **`AsyncRepository`** (the `async` feature) runs a call on tokio's
+  blocking pool: `run(|repo| ...)`, async forms of the common calls, and
+  `AsyncScopedRepo` for a handle, whose `call` runs the shared JSON
+  operations. Postgres needs nothing from the host's runtime.
+- Afterwards: a merge base 0.1 ms on SQLite and 6–19 ms on Postgres once
+  filled (the first call 1.3–1.8 s and 4–6 s), a refused rewind 30 ms and
+  60–110 ms (the first 0.2 s and 0.5–1 s), and sealing on Postgres 3 s
+  instead of 16 s.
+
 - **`ScopedRepo`** exposes the `Repository` operations. Every one of
   them:
   - fills provenance from the context (principal, agent, delegation,
@@ -977,7 +1018,7 @@ binding).
 | t-003 | **Several stores per process.** Add a `StoreProvider` trait, `open(store_id) -> Arc<Repository>`, with two implementations. **Postgres:** one shared pool; each store is a cheap view keyed by the existing `tenant_id` column; each transaction sets `SET LOCAL app.store_id`; Row-Level Security policies on every table, under an app role without `BYPASSRLS`, so a query that forgets the filter returns nothing. **SQLite:** one file per store under a directory. Bound per-store in-memory state (watchers, speculations) with eviction. Builds on Plan D t-004 (transactions). Plan G's reference hub uses the Postgres half. *As built, the Postgres half:* `PostgresStorage::for_tenant` opens a store on the shared pool (1.4.2). Row-level security checks `asg.tenant`, which every checkout sets for the session, not per transaction, since most statements run outside one; the policies are off until `set_row_security` switches them on per database. *Decided 2026-10-29:* that half is all of it; the trait, the SQLite file per store and the bounded per-store state are dropped, and hosts cache stores themselves. | 1 |
 | t-004 | **Policy-backed `Authorizer`.** An `Authorizer` implementation backed by the policy crate, with Cedar evaluated in-process through the `cedar-policy` crate instead of the `cedar` CLI (today one subprocess per evaluation, `agentstategraph-policy-cedar/src/lib.rs:169`). Pass real principal attributes and groups from the context instead of an empty `Agent::"<id>"`. Make `/policies` a protected path that only policy APIs can write. *As built (1.8):* see "Then (t-004)" above. | 2 |
 | t-005 | **Namespace read isolation.** Commit-id and prefix resolution only sees commits reachable from the context's namespace, through a commit → namespace index maintained on ref moves; measure it against a reachability walk first. Filter sessions, history rollups and control-ref records (Plan G t-001) by namespace. Make cross-namespace reads an explicit authorizer action. *As built (1.8):* see "Then (t-005)" above. Taints and reminders don't record a namespace, so filtering them is t-011. | 2 |
-| t-006 | **Host-friendly performance.** Add an async facade (`AsyncRepository`) that runs operations on a blocking pool, so tokio hosts don't stall reactor threads. Plan D t-002 already frees storage from the caller's runtime. Bound the per-write epoch-seal check: index sealed commits and check only the commits a ref move would orphan, instead of scanning every epoch and walking the reachable graph (`repo.rs:3085-3129`). Add generation numbers to the commit graph so merge-base and bounded walks stop early. *Partly built (2026-11-07):* the seal check now runs only for a move that could orphan a sealed commit: one of `main` onto a commit that isn't its head or built on it (`seal_check_needed`). A write to any other ref, or a commit on `main`'s head, skips it. Before that it cost every write 0.5 s on a 2.5 GB store with 364 epochs, and up to 1.6 s where seals bound. A rewind still scans every epoch and walks the graph, and the async facade and generation numbers aren't built. | 2 |
+| t-006 | **Host-friendly performance.** Add an async facade (`AsyncRepository`) that runs operations on a blocking pool, so tokio hosts don't stall reactor threads. Plan D t-002 already frees storage from the caller's runtime. Bound the per-write epoch-seal check: index sealed commits and check only the commits a ref move would orphan, instead of scanning every epoch and walking the reachable graph (`repo.rs:3085-3129`). Add generation numbers to the commit graph so merge-base and bounded walks stop early. *Partly built (2026-11-07):* the seal check now runs only for a move that could orphan a sealed commit: one of `main` onto a commit that isn't its head or built on it (`seal_check_needed`). A write to any other ref, or a commit on `main`'s head, skips it. Before that it cost every write 0.5 s on a 2.5 GB store with 364 epochs, and up to 1.6 s where seals bound. *As built (unreleased, the rest):* see "Then (t-006)" above. | 2 |
 | t-007 | **Context through the surfaces.** The MCP server builds a context per call (namespace from the argument, not `fork_namespace`), and so does the HTTP server (principal from the authenticated key, Plan E t-006). Expose `scoped` in the FFI and language bindings once the Rust API settles. ASG's own server stays a single-store reference server, but it uses the same API. *As built (1.8), the servers:* see "Then (t-007)" above. *The FFI and bindings (t-012, unreleased):* see "Then (t-012)" above. | 2 |
 | t-008 | **Store lifecycle.** Export and import a whole store (reusing Plan G's bundle format); purge a store (delete every row for its id, which is clean because dedup is per store); history retention with sealed epochs exempt. Erasing *part* of a store (one person's data) conflicts with content-addressed, sealed history, so it uses redaction commits plus GC: the commit removes the data, history is rewritten past it, and GC drops what's unreachable (decided 2026-10-29). *As built:* `Repository::export_store` writes every ref in every namespace as a Plan G bundle, with the commits they reach and the objects their trees need, so taints, reminders and epochs go too, on `_control`; the control ref's bookkeeping refs, sessions, the search index and history rollups stay behind. `Repository::import_store` stores what the bundle reader verifies, moves no ref until the whole bundle is read and every ref's commit is there with its whole tree, refuses a ref that already points elsewhere, then rebuilds the taint, reminder and epoch tables from the imported control ref. Retention is Plan B's `gc_sweep` with a `RetentionPolicy`, which keeps sealed epochs' commits; an export of a swept store carries the commits whose trees a sweep took without them (`missing_set` reports them as `pruned`). Purge stays the host's (`ctxone-hub tenant purge`), and partial erasure isn't built. | 3 |
 | t-009 | **Rolling-upgrade schema contract.** Migrations follow expand-then-contract, so two versions of an embedder can share a database during a deploy. At startup, refuse a schema newer than the binary understands. Extends Plan D t-006. *As built:* `asg_schema` stamps two numbers per backend, the schema `version` and `compatible_from`, the oldest version a build must understand to use the database. An expand migration leaves `compatible_from` alone; a contract migration raises it to its own version. A build refuses a database whose `compatible_from` is above its own version, with `StorageError::SchemaTooNew`, before migrating anything, and uses a newer build's database as it is otherwise, so a replica that restarts mid-deploy, or a rolled-back one, still starts. Postgres is at version 9 with `compatible_from` 9: version 9 drops the index on `data -> 'id'` that builds before it walk history through, and without it each step of their walks would read all of the tenant's commits. (Version 7 raised it before: it keeps a row's exact JSON beside its JSONB when it holds U+0000, which JSONB can't, and an older build would read the JSONB's U+FFFD instead.) SQLite gets its first stamp (version 1); its migrations still check for what they add. | 3 |

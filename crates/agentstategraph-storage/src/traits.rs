@@ -460,6 +460,34 @@ pub trait CommitStore: Send + Sync {
     /// orphaned historical commits.
     fn all_commit_ids(&self) -> Result<Vec<ObjectId>, StorageError>;
 
+    // -- Commit generations (DESIGN.md Plan F t-006) -------------------------
+    // A commit's generation is the length of the longest path from it back to
+    // a root (a root is 0). Ids can't hold it, so a backend keeps it in a
+    // derived, rebuildable table that the repository fills as it needs it.
+    // Walks ordered by generation stop early: a merge base is found once the
+    // walk has passed it, not after reading both histories. A backend that
+    // doesn't keep generations says so, and the repository walks whole
+    // histories instead.
+
+    /// Whether this backend keeps commit generations. The default is `false`,
+    /// and the other generation methods then do nothing.
+    fn commit_generations_supported(&self) -> bool {
+        false
+    }
+
+    /// The stored generation of each of `ids`, in order: `None` where none is
+    /// stored.
+    fn commit_generations(&self, ids: &[ObjectId]) -> Result<Vec<Option<u64>>, StorageError> {
+        Ok(vec![None; ids.len()])
+    }
+
+    /// Store generations. Each must be right: the repository stores one only
+    /// for a commit whose whole history it has read.
+    fn set_commit_generations(&self, entries: &[(ObjectId, u64)]) -> Result<(), StorageError> {
+        let _ = entries;
+        Ok(())
+    }
+
     // -- Project-history metrics (Plan A t-001) ------------------------------
     // Derived, rebuildable tables distilled from the commit chain. A backend
     // that doesn't implement them is simply "no history" — the feature is
@@ -929,6 +957,30 @@ pub trait EpochStore: Send + Sync {
     /// Transition a sealed epoch to Archived. Fails if the epoch is not
     /// found or is not in the Sealed state.
     fn archive_epoch(&self, id: &str) -> Result<(), StorageError>;
+
+    // -- Sealed-commit index (DESIGN.md Plan F t-006) ------------------------
+    // Which epochs seal each commit, so a rewind of `main` can ask about the
+    // few commits it would orphan instead of loading every sealed epoch.
+
+    /// Whether this backend keeps the sealed-commit index. The default is
+    /// `false`, and the repository loads the sealed epochs instead.
+    fn sealed_index_supported(&self) -> bool {
+        false
+    }
+
+    /// Each `(commit, epoch id)` where a sealed or archived epoch's sealed set
+    /// holds one of `commits`. It answers for every sealed epoch, including
+    /// any an older build sealed without indexing it: a backend indexes such
+    /// epochs before it answers.
+    fn sealed_epochs_of(
+        &self,
+        commits: &[ObjectId],
+    ) -> Result<Vec<(ObjectId, String)>, StorageError> {
+        let _ = commits;
+        Err(StorageError::Backend(
+            "this backend doesn't keep the sealed-commit index".into(),
+        ))
+    }
 }
 
 /// Durable storage of agent sessions and their association with commits.

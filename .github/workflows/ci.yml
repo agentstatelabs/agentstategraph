@@ -92,6 +92,10 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked --exclude agentstategraph-python
 
+      # AsyncRepository is behind the off-by-default `async` feature.
+      - name: Async facade
+        run: cargo test --locked -p agentstategraph --features async --test async_repo
+
       # Postgres TLS is opt-in (postgres-tls). Run it against a local server
       # that refuses plaintext, with a certificate from a throwaway CA.
       - name: Postgres TLS
