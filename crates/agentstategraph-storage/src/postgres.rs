@@ -1407,6 +1407,301 @@ impl PostgresStorage {
     }
 }
 
+// ─── Keyed lookups ──────────────────────────────────────────
+
+/// The columns `row_to_epoch` reads, in the order it takes them, as a literal
+/// `concat!` can take (see [`EPOCH_COLUMNS`]).
+macro_rules! epoch_columns {
+    () => {
+        "id, description, status, created_at, sealed_at, summary,
+         root_intents, agents, tags, sealed_commits, seal_hash, namespace, scope"
+    };
+}
+
+/// The statements that find a tenant's rows by key: one row by its primary
+/// key, or several by a list of keys.
+///
+/// Their plans mustn't depend on the table's statistics. Two states of the
+/// statistics made the planner read all of a tenant's rows for each lookup
+/// (EXPLAIN ANALYZE, Postgres 16, a tenant of 100,000 commits and 100,000
+/// objects):
+///
+/// - **Statistics older than the tenant**: one created since the last
+///   ANALYZE, which on a shared table can be a long while, since autoanalyze
+///   waits for a tenth of the rows to change. The planner takes a bound `$n`
+///   as a constant and looks it up, so `tenant_id = '<the tenant>'` looks
+///   like it matches one row, and reading all of the tenant's rows looks as
+///   cheap as reading one.
+///   - A lookup by primary key went through another index that starts with
+///     `tenant_id`, and filtered: `get_commit` took up to 45 ms and
+///     `has_commit` up to 35 ms, against 0.06 ms.
+///   - A lookup by `= ANY` used the primary key with only `tenant_id` as its
+///     condition, and the list as a filter: `batch_get_objects` of 20 ids
+///     took 227 ms, against 0.2 ms.
+/// - **No statistics at all**, in a table never analyzed. The planner takes
+///   each key to match 0.5% of the rows, so a list of 20 keys or more looks
+///   no better than the tenant alone: `batch_get_objects` of 1,000 ids took
+///   219 ms, and a namespace index lookup of 20 ids took 63 ms.
+///
+/// So each statement names its tenant as `(SELECT $n::text)`, not `$n`. That
+/// is an InitPlan, whose value the planner can't see. It prices the tenant at
+/// the table's average (its rows over its distinct tenants), and then only
+/// the whole key finds a row cheaply. A list of keys is unnested, and each
+/// key looked up with `LATERAL ... LIMIT 1`, which is always one seek. A
+/// lookup that joins is kept out of the join, by `LATERAL ... LIMIT 1` (the
+/// GC mark round) or `OFFSET 0` (the distilled check), as the walks keep
+/// theirs ([`LIST_COMMITS_DAG_SQL`]). An extra check on a column that
+/// another index covers is written `(..) IS TRUE`, which keeps it out of the
+/// index condition: with no statistics, that index ties with the primary
+/// key. With row-level security on, the policy's
+/// `tenant_id = current_setting(..)` joins the same equivalence class and
+/// becomes a one-time check of the setting, and the plans are the same.
+///
+/// A delete can't take the `LATERAL` form, so the two deletes by a list of
+/// keys (`DELETE_LEAVES`, `GC_SWEEP_DELETE`) only hide the tenant. In a table
+/// never analyzed they may still read the ref's leaves, or the tenant's
+/// objects, through the primary key, as they did before.
+///
+/// Statements that read all of a tenant's rows keep `$n`. So do lookups by
+/// whole key with `=` on a table whose only index on `tenant_id` is its
+/// primary key (objects, refs, namespaces): there's nothing else to pick.
+/// The test `keyed_lookups_seek_by_primary_key_whatever_the_statistics`
+/// EXPLAINs every statement here.
+mod keyed {
+    // commits
+
+    /// Tenant `$1`'s commit `$2`.
+    pub(super) const GET_COMMIT: &str =
+        "SELECT data, exact FROM commits WHERE tenant_id = (SELECT $1::text) AND id = $2";
+
+    /// Whether tenant `$1` has commit `$2`.
+    pub(super) const HAS_COMMIT: &str = "SELECT EXISTS(
+             SELECT 1 FROM commits WHERE tenant_id = (SELECT $1::text) AND id = $2
+         ) as e";
+
+    /// Whether tenant `$1`'s commit `$2` is at or before its history cursor.
+    /// The commit is found on its own, then compared with the cursor:
+    /// `OFFSET 0` keeps the planner from folding it into the join, which in
+    /// a table never analyzed read `idx_commits_tenant_xid` up to the cursor
+    /// (3–4 ms on 100,000 commits, against 0.05 ms).
+    pub(super) const COMMIT_DISTILLED: &str = "SELECT EXISTS (
+             SELECT 1
+             FROM (SELECT xid, id FROM commits
+                   WHERE tenant_id = (SELECT $1::text) AND id = $2
+                   OFFSET 0) c
+             JOIN asg_history_cursor k ON k.tenant_id = (SELECT $1::text)
+             WHERE (c.xid, c.id) <= (k.xid, k.commit_id)
+         )";
+
+    /// Put tenant `$2`'s commit `$3` in epoch `$1`, unless it's in it.
+    pub(super) const SET_COMMIT_EPOCH: &str = "UPDATE commits SET epoch_id = $1
+         WHERE tenant_id = (SELECT $2::text) AND id = $3 AND epoch_id IS DISTINCT FROM $1";
+
+    /// Put tenant `$2`'s commit `$3` in session `$1`, unless it's in it.
+    pub(super) const SET_COMMIT_SESSION: &str = "UPDATE commits SET session_id = $1
+         WHERE tenant_id = (SELECT $2::text) AND id = $3 AND session_id IS DISTINCT FROM $1";
+
+    // objects
+
+    /// Tenant `$1`'s objects with the ids in `$2`. An id asked for twice
+    /// comes back twice.
+    pub(super) const GET_OBJECTS: &str = "SELECT o.id, o.data, o.exact
+         FROM unnest($2::bytea[]) AS wanted(id)
+         CROSS JOIN LATERAL (
+             SELECT id, data, exact FROM objects
+             WHERE tenant_id = (SELECT $1::text) AND id = wanted.id
+             LIMIT 1
+         ) o";
+
+    /// Mark the ids in `$2` that are tenant `$1`'s objects, and add the
+    /// newly marked ones to the frontier (see `gc_mark`).
+    pub(super) const GC_MARK_SEED: &str = "WITH marked AS (
+             INSERT INTO gc_mark (id)
+             SELECT o.id
+             FROM unnest($2::bytea[]) AS seed(id)
+             CROSS JOIN LATERAL (
+                 SELECT id FROM objects
+                 WHERE tenant_id = (SELECT $1::text) AND id = seed.id
+                 LIMIT 1
+             ) o
+             ON CONFLICT DO NOTHING
+             RETURNING id
+         )
+         INSERT INTO gc_frontier (id) SELECT id FROM marked";
+
+    /// Take up to `$2` ids off the frontier, each with tenant `$1`'s object
+    /// of that id (none when it isn't one). Each object is a
+    /// `LATERAL ... LIMIT 1` lookup: as a join, in a table never analyzed,
+    /// each batch hashed all of the tenant's objects (49 ms for 1,000 ids
+    /// out of 100,000 objects, against 1.7 ms).
+    pub(super) const GC_MARK_ROUND: &str = "WITH next AS (
+             DELETE FROM gc_frontier
+             WHERE id IN (SELECT id FROM gc_frontier LIMIT $2)
+             RETURNING id
+         )
+         SELECT o.data, o.exact FROM next
+         LEFT JOIN LATERAL (
+             SELECT data, exact FROM objects
+             WHERE tenant_id = (SELECT $1::text) AND id = next.id
+             LIMIT 1
+         ) o ON true";
+
+    /// Delete tenant `$1`'s objects with the ids in `$2` last written before
+    /// `$3`.
+    pub(super) const GC_SWEEP_DELETE: &str = "DELETE FROM objects
+         WHERE tenant_id = (SELECT $1::text) AND id = ANY($2) AND written_at < $3";
+
+    // namespace_commits and leaf_rows
+
+    /// Which of the commit ids in `$3` tenant `$1`'s index of namespace `$2`
+    /// holds.
+    pub(super) const NAMESPACE_INDEX_HAS: &str = "SELECT n.commit_id
+         FROM unnest($3::bytea[]) AS wanted(id)
+         CROSS JOIN LATERAL (
+             SELECT commit_id FROM namespace_commits
+             WHERE tenant_id = (SELECT $1::text) AND namespace = $2
+               AND commit_id = wanted.id
+             LIMIT 1
+         ) n";
+
+    /// Delete the leaves at the paths in `$4` from tenant `$1`'s leaf index
+    /// of ref `$3` in namespace `$2`.
+    pub(super) const DELETE_LEAVES: &str = "DELETE FROM leaf_rows
+         WHERE tenant_id = (SELECT $1::text) AND namespace = $2 AND ref = $3
+           AND path = ANY($4)";
+
+    // epochs
+
+    /// Seal tenant `$6`'s epoch `$7` unless it's sealed or archived.
+    pub(super) const SEAL_EPOCH: &str = "UPDATE epochs
+         SET status = 'Sealed', sealed_at = $1, summary = $2,
+             sealed_commits = $3, seal_hash = $4, commit_count = $5
+         WHERE tenant_id = (SELECT $6::text) AND id = $7
+           AND status NOT IN ('Sealed', 'Archived')";
+
+    /// Whether tenant `$1` has epoch `$2`.
+    pub(super) const EPOCH_EXISTS: &str =
+        "SELECT 1 FROM epochs WHERE tenant_id = (SELECT $1::text) AND id = $2";
+
+    /// Give tenant `$2`'s epoch `$3` namespace `$1`, unless it has one. The
+    /// check is `(..) IS TRUE` to keep it out of the index condition: with
+    /// no statistics, `idx_epochs_tenant_namespace` ties with the primary
+    /// key.
+    pub(super) const ASSIGN_EPOCH_NAMESPACE: &str = "UPDATE epochs SET namespace = $1
+         WHERE tenant_id = (SELECT $2::text) AND id = $3 AND (namespace IS NULL) IS TRUE";
+
+    /// Tenant `$1`'s epoch `$2`.
+    pub(super) const GET_EPOCH: &str = concat!(
+        "SELECT ",
+        epoch_columns!(),
+        " FROM epochs WHERE tenant_id = (SELECT $1::text) AND id = $2"
+    );
+
+    /// Archive tenant `$1`'s epoch `$2` if it's sealed. The check is
+    /// `(..) IS TRUE` to keep it out of the index condition: with no
+    /// statistics, `idx_epochs_tenant_status` ties with the primary key and
+    /// won.
+    pub(super) const ARCHIVE_EPOCH: &str = "UPDATE epochs SET status = 'Archived'
+         WHERE tenant_id = (SELECT $1::text) AND id = $2 AND (status = 'Sealed') IS TRUE";
+
+    /// Lock tenant `$1`'s epoch `$2` and read its status.
+    pub(super) const LOCK_EPOCH: &str = "SELECT status FROM epochs
+         WHERE tenant_id = (SELECT $1::text) AND id = $2 FOR UPDATE";
+
+    /// Count one more commit in tenant `$1`'s epoch `$2`.
+    pub(super) const COUNT_EPOCH_COMMIT: &str = "UPDATE epochs SET commit_count = commit_count + 1
+         WHERE tenant_id = (SELECT $1::text) AND id = $2";
+
+    // sessions
+
+    /// Create or replace tenant `$1`'s session `$2`, keeping its commit count.
+    pub(super) const PUT_SESSION: &str = "INSERT INTO sessions
+         (tenant_id, id, agent_id, parent_id, scope_path, scope_branch,
+          scope_namespace, status, created_at, ended_at, metadata, commit_count)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
+                 COALESCE(
+                     (SELECT commit_count FROM sessions
+                      WHERE tenant_id = (SELECT $1::text) AND id = $2),
+                     0))
+         ON CONFLICT (tenant_id, id) DO UPDATE
+           SET agent_id = EXCLUDED.agent_id,
+               parent_id = EXCLUDED.parent_id,
+               scope_path = EXCLUDED.scope_path,
+               scope_branch = EXCLUDED.scope_branch,
+               scope_namespace = EXCLUDED.scope_namespace,
+               status = EXCLUDED.status,
+               created_at = EXCLUDED.created_at,
+               ended_at = EXCLUDED.ended_at,
+               metadata = EXCLUDED.metadata";
+
+    /// End tenant `$3`'s session `$4` with status `$1` at `$2`, if it's
+    /// active.
+    pub(super) const END_SESSION: &str = "UPDATE sessions SET status = $1, ended_at = $2
+         WHERE tenant_id = (SELECT $3::text) AND id = $4 AND status = 'Active'";
+
+    /// Whether tenant `$1` has session `$2`.
+    pub(super) const SESSION_EXISTS: &str =
+        "SELECT 1 FROM sessions WHERE tenant_id = (SELECT $1::text) AND id = $2";
+
+    /// Tenant `$1`'s session `$2`.
+    pub(super) const GET_SESSION: &str = "SELECT id, agent_id, parent_id, scope_path,
+                scope_branch, scope_namespace, status, created_at, ended_at, metadata
+         FROM sessions WHERE tenant_id = (SELECT $1::text) AND id = $2";
+
+    /// Lock tenant `$1`'s session `$2` and read its status.
+    pub(super) const LOCK_SESSION: &str = "SELECT status FROM sessions
+         WHERE tenant_id = (SELECT $1::text) AND id = $2 FOR UPDATE";
+
+    /// Count one more commit in tenant `$1`'s session `$2`.
+    pub(super) const COUNT_SESSION_COMMIT: &str = "UPDATE sessions
+         SET commit_count = commit_count + 1
+         WHERE tenant_id = (SELECT $1::text) AND id = $2";
+
+    // taints
+
+    /// When tenant `$1`'s taint `$2` was resolved, if it was.
+    pub(super) const TAINT_RESOLVED_AT: &str =
+        "SELECT resolved_at FROM taints WHERE tenant_id = (SELECT $1::text) AND id = $2";
+
+    /// Resolve tenant `$1`'s taint `$2`.
+    pub(super) const RESOLVE_TAINT: &str = "UPDATE taints
+         SET resolved_at = $3, resolved_by = $4, resolved_reason = $5, resolved_proof = $6
+         WHERE tenant_id = (SELECT $1::text) AND id = $2";
+
+    /// Tenant `$1`'s taint `$2`.
+    pub(super) const GET_TAINT: &str =
+        "SELECT * FROM taints WHERE tenant_id = (SELECT $1::text) AND id = $2";
+
+    /// Record commit `$3` on tenant `$1`'s taint `$2`, if it's unresolved.
+    /// The check is `(..) IS TRUE` so that it doesn't match the predicate of
+    /// `idx_taints_unique_active`: with no statistics, a scan of that
+    /// partial index for the tenant looked cheaper than the primary key.
+    pub(super) const SET_TAINT_COMMIT: &str = "UPDATE taints SET commit_id = $3
+         WHERE tenant_id = (SELECT $1::text) AND id = $2 AND (resolved_at IS NULL) IS TRUE";
+
+    // reminders
+
+    /// Rewrite tenant `$1`'s reminder `$2`.
+    pub(super) const UPDATE_REMINDER: &str = "UPDATE reminders SET
+            title = $3, instructions = $4, commands = $5, refs = $6,
+            priority = $7, due_at = $8, schedule = $9, autonomous = $10,
+            created_by = $11, created_at = $12, status = $13,
+            snoozed_until = $14, executions = $15, tags = $16
+         WHERE tenant_id = (SELECT $1::text) AND id = $2";
+
+    /// Tenant `$1`'s reminder `$2`.
+    pub(super) const GET_REMINDER: &str =
+        "SELECT * FROM reminders WHERE tenant_id = (SELECT $1::text) AND id = $2";
+
+    /// Lock tenant `$1`'s reminder `$2` and read it.
+    pub(super) const LOCK_REMINDER: &str =
+        "SELECT * FROM reminders WHERE tenant_id = (SELECT $1::text) AND id = $2 FOR UPDATE";
+
+    /// Delete tenant `$1`'s reminder `$2`.
+    pub(super) const DELETE_REMINDER: &str =
+        "DELETE FROM reminders WHERE tenant_id = (SELECT $1::text) AND id = $2";
+}
+
 // ─── ObjectStore ────────────────────────────────────────────
 
 impl ObjectStore for PostgresStorage {
@@ -1524,10 +1819,7 @@ impl ObjectStore for PostgresStorage {
         let found = self.block_on(async {
             let client = self.client().await?;
             let rows = client
-                .query(
-                    "SELECT id, data, exact FROM objects WHERE tenant_id = $1 AND id = ANY($2)",
-                    &[&self.tenant_id, &wanted],
-                )
+                .query(keyed::GET_OBJECTS, &[&self.tenant_id, &wanted])
                 .await
                 .map_err(|e| StorageError::Backend(format!("batch get objects: {e}")))?;
             let mut found = std::collections::HashMap::with_capacity(rows.len());
@@ -1590,8 +1882,7 @@ impl ObjectStore for PostgresStorage {
                     removed_paths.iter().map(|p| leaf_text(p)).collect();
                 let removed: Vec<&str> = removed.iter().map(|p| p.as_ref()).collect();
                 tx.execute(
-                    "DELETE FROM leaf_rows
-                     WHERE tenant_id = $1 AND namespace = $2 AND ref = $3 AND path = ANY($4)",
+                    keyed::DELETE_LEAVES,
                     &[&self.tenant_id, &namespace, &ref_name, &removed],
                 )
                 .await
@@ -1680,8 +1971,7 @@ impl ObjectStore for PostgresStorage {
                     removed_paths.iter().map(|p| leaf_text(p)).collect();
                 let removed: Vec<&str> = removed.iter().map(|p| p.as_ref()).collect();
                 tx.execute(
-                    "DELETE FROM leaf_rows
-                     WHERE tenant_id = $1 AND namespace = $2 AND ref = $3 AND path = ANY($4)",
+                    keyed::DELETE_LEAVES,
                     &[&self.tenant_id, &namespace, &ref_name, &removed],
                 )
                 .await
@@ -1756,7 +2046,7 @@ impl ObjectStore for PostgresStorage {
 /// way [`LIST_COMMITS_DAG_SQL`] does and for the same reasons.
 const LIST_COMMITS_SQL: &str = "WITH RECURSIVE line(tenant, data, exact, n) AS (
          SELECT tenant_id, data, exact, 1::BIGINT FROM commits
-         WHERE tenant_id = $1 AND id = $2
+         WHERE tenant_id = (SELECT $1::text) AND id = $2
        UNION ALL
          SELECT line.tenant, parent.data, parent.exact, line.n + 1
          FROM line
@@ -1798,14 +2088,15 @@ const LIST_COMMITS_SQL: &str = "WITH RECURSIVE line(tenant, data, exact, n) AS (
 /// tenant with the one the walk carries from its starting row, not with
 /// `$1`. The planner can't see that value, so it prices a tenant at the
 /// table's average, and only the primary key finds a single row. (The
-/// starting row is one lookup, like `get_commit`.) The lookups go through
+/// starting row names the tenant as [`keyed`] does, for the same reason.)
+/// The lookups go through
 /// `LATERAL ... LIMIT 1`, which keeps each one an index lookup: given a plain
 /// join, the planner may hash the tenant's whole commit table instead.
 /// `reached` is sorted while its rows are narrow, so the commits come out in
 /// walk order without being sorted themselves.
 const LIST_COMMITS_DAG_SQL: &str = "WITH RECURSIVE walk(tenant, id, parents) AS (
          SELECT tenant_id, id, data -> 'parents' FROM commits
-         WHERE tenant_id = $1 AND id = $2
+         WHERE tenant_id = (SELECT $1::text) AND id = $2
        UNION
          SELECT walk.tenant, parent.id, parent.parents
          FROM walk
@@ -1947,7 +2238,7 @@ impl CommitStore for PostgresStorage {
 
             let row = client
                 .query_opt(
-                    "SELECT data, exact FROM commits WHERE tenant_id = $1 AND id = $2",
+                    keyed::GET_COMMIT,
                     &[&self.tenant_id, &id.as_bytes().as_slice()],
                 )
                 .await
@@ -1993,7 +2284,7 @@ impl CommitStore for PostgresStorage {
 
             let row = client
                 .query_one(
-                    "SELECT EXISTS(SELECT 1 FROM commits WHERE tenant_id = $1 AND id = $2) as e",
+                    keyed::HAS_COMMIT,
                     &[&self.tenant_id, &id.as_bytes().as_slice()],
                 )
                 .await
@@ -2197,12 +2488,7 @@ impl CommitStore for PostgresStorage {
             let client = self.client().await?;
             let row = client
                 .query_one(
-                    "SELECT EXISTS (
-                         SELECT 1 FROM commits c
-                         JOIN asg_history_cursor k ON k.tenant_id = c.tenant_id
-                         WHERE c.tenant_id = $1 AND c.id = $2
-                           AND (c.xid, c.id) <= (k.xid, k.commit_id)
-                     )",
+                    keyed::COMMIT_DISTILLED,
                     &[&self.tenant_id, &id.as_bytes().as_slice()],
                 )
                 .await
@@ -2558,6 +2844,11 @@ async fn gc_release(client: PgClient) {
     drop(deadpool_postgres::Object::take(client.into_inner()));
 }
 
+/// The session's empty mark set and frontier for [`gc_mark`].
+const GC_MARK_TABLES: &str = "CREATE TEMP TABLE IF NOT EXISTS gc_mark (id BYTEA PRIMARY KEY);
+     CREATE TEMP TABLE IF NOT EXISTS gc_frontier (id BYTEA PRIMARY KEY);
+     TRUNCATE gc_mark, gc_frontier;";
+
 /// Fill the temp table `gc_mark` with every object of `tenant_id` reachable
 /// from `roots`, breadth first in batches of `batch`, so the mark set lives in
 /// the database rather than in memory. Each statement commits on its own: a
@@ -2569,22 +2860,12 @@ async fn gc_mark(
     batch: i64,
 ) -> Result<(), StorageError> {
     client
-        .batch_execute(
-            "CREATE TEMP TABLE IF NOT EXISTS gc_mark (id BYTEA PRIMARY KEY);
-             CREATE TEMP TABLE IF NOT EXISTS gc_frontier (id BYTEA PRIMARY KEY);
-             TRUNCATE gc_mark, gc_frontier;",
-        )
+        .batch_execute(GC_MARK_TABLES)
         .await
         .map_err(|e| gc_error("mark setup", &e))?;
     // Marks only ids that are stored objects, so the mark is a subset of the
     // tenant's objects; each newly marked id joins the frontier.
-    let mark = "WITH marked AS (
-                    INSERT INTO gc_mark (id)
-                    SELECT o.id FROM objects o WHERE o.tenant_id = $1 AND o.id = ANY($2)
-                    ON CONFLICT DO NOTHING
-                    RETURNING id
-                )
-                INSERT INTO gc_frontier (id) SELECT id FROM marked";
+    let mark = keyed::GC_MARK_SEED;
     let seeds: Vec<&[u8]> = roots.iter().map(|r| r.as_bytes().as_slice()).collect();
     client
         .execute(mark, &[&tenant_id, &seeds])
@@ -2592,16 +2873,7 @@ async fn gc_mark(
         .map_err(|e| gc_error("mark roots", &e))?;
     loop {
         let rows = client
-            .query(
-                "WITH next AS (
-                     DELETE FROM gc_frontier
-                     WHERE id IN (SELECT id FROM gc_frontier LIMIT $2)
-                     RETURNING id
-                 )
-                 SELECT o.data, o.exact FROM next
-                 LEFT JOIN objects o ON o.tenant_id = $1 AND o.id = next.id",
-                &[&tenant_id, &batch],
-            )
+            .query(keyed::GC_MARK_ROUND, &[&tenant_id, &batch])
             .await
             .map_err(|e| gc_error("mark frontier", &e))?;
         if rows.is_empty() {
@@ -2704,11 +2976,7 @@ async fn gc_sweep(
         after = last.clone();
         deleted_target += dead.len() as i64;
         objects_deleted += client
-            .execute(
-                "DELETE FROM objects
-                 WHERE tenant_id = $1 AND id = ANY($2) AND written_at < $3",
-                &[&tenant_id, &dead, &cutoff],
-            )
+            .execute(keyed::GC_SWEEP_DELETE, &[&tenant_id, &dead, &cutoff])
             .await
             .map_err(|e| gc_error("delete", &e))? as i64;
     }
@@ -3457,11 +3725,7 @@ impl RefStore for PostgresStorage {
         let present: std::collections::HashSet<Vec<u8>> = self.block_on(async {
             let client = self.client().await?;
             let rows = client
-                .query(
-                    "SELECT commit_id FROM namespace_commits
-                     WHERE tenant_id = $1 AND namespace = $2 AND commit_id = ANY($3::BYTEA[])",
-                    &[&self.tenant_id, &ns, &wanted],
-                )
+                .query(keyed::NAMESPACE_INDEX_HAS, &[&self.tenant_id, &ns, &wanted])
                 .await
                 .map_err(|e| StorageError::Backend(format!("namespace index: {e}")))?;
             Ok::<_, StorageError>(rows.iter().map(|r| r.get::<_, Vec<u8>>(0)).collect())
@@ -3637,8 +3901,7 @@ fn commit_count_param(n: usize) -> i32 {
 }
 
 /// The columns `row_to_epoch` reads, in the order it takes them.
-const EPOCH_COLUMNS: &str = "id, description, status, created_at, sealed_at, summary,
-     root_intents, agents, tags, sealed_commits, seal_hash, namespace, scope";
+const EPOCH_COLUMNS: &str = epoch_columns!();
 
 fn epoch_from_row(row: &tokio_postgres::Row) -> Result<Epoch, StorageError> {
     row_to_epoch(
@@ -3774,11 +4037,7 @@ impl EpochStore for PostgresStorage {
             // check and overwrite each other's seal.
             let sealed = client
                 .execute(
-                    "UPDATE epochs
-                     SET status = 'Sealed', sealed_at = $1, summary = $2,
-                         sealed_commits = $3, seal_hash = $4, commit_count = $5
-                     WHERE tenant_id = $6 AND id = $7
-                       AND status NOT IN ('Sealed', 'Archived')",
+                    keyed::SEAL_EPOCH,
                     &[
                         &sealed_at.to_rfc3339(),
                         &summary,
@@ -3795,10 +4054,7 @@ impl EpochStore for PostgresStorage {
                 return Ok(());
             }
             let exists = client
-                .query_opt(
-                    "SELECT 1 FROM epochs WHERE tenant_id = $1 AND id = $2",
-                    &[&self.tenant_id, &id],
-                )
+                .query_opt(keyed::EPOCH_EXISTS, &[&self.tenant_id, &id])
                 .await
                 .map_err(|e| StorageError::Backend(format!("seal lookup: {}", e)))?;
             match exists {
@@ -3814,8 +4070,7 @@ impl EpochStore for PostgresStorage {
             // `namespace IS NULL` makes this assign-only — see the trait docs.
             let changed = client
                 .execute(
-                    "UPDATE epochs SET namespace = $1
-                     WHERE tenant_id = $2 AND id = $3 AND namespace IS NULL",
+                    keyed::ASSIGN_EPOCH_NAMESPACE,
                     &[&namespace, &self.tenant_id, &id],
                 )
                 .await
@@ -3824,10 +4079,7 @@ impl EpochStore for PostgresStorage {
                 return Ok(true);
             }
             let row = client
-                .query_opt(
-                    "SELECT 1 FROM epochs WHERE tenant_id = $1 AND id = $2",
-                    &[&self.tenant_id, &id],
-                )
+                .query_opt(keyed::EPOCH_EXISTS, &[&self.tenant_id, &id])
                 .await
                 .map_err(|e| StorageError::Backend(format!("assign epoch lookup: {}", e)))?;
             match row {
@@ -3861,10 +4113,7 @@ impl EpochStore for PostgresStorage {
             let client = self.client().await?;
 
             let row = client
-                .query_opt(
-                    &format!("SELECT {EPOCH_COLUMNS} FROM epochs WHERE tenant_id = $1 AND id = $2"),
-                    &[&self.tenant_id, &id],
-                )
+                .query_opt(keyed::GET_EPOCH, &[&self.tenant_id, &id])
                 .await
                 .map_err(|e| StorageError::Backend(format!("get epoch: {}", e)))?;
 
@@ -3907,11 +4156,7 @@ impl EpochStore for PostgresStorage {
         self.block_on(async {
             let client = self.client().await?;
             let n = client
-                .execute(
-                    "UPDATE epochs SET status = 'Archived'
-                      WHERE tenant_id = $1 AND id = $2 AND status = 'Sealed'",
-                    &[&self.tenant_id, &id],
-                )
+                .execute(keyed::ARCHIVE_EPOCH, &[&self.tenant_id, &id])
                 .await
                 .map_err(|e| StorageError::Backend(format!("archive epoch: {}", e)))?;
             if n == 0 {
@@ -3935,10 +4180,7 @@ impl EpochStore for PostgresStorage {
                 .await
                 .map_err(|e| StorageError::Backend(format!("begin assoc: {e}")))?;
             let row = tx
-                .query_opt(
-                    "SELECT status FROM epochs WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
-                    &[&self.tenant_id, &epoch_id],
-                )
+                .query_opt(keyed::LOCK_EPOCH, &[&self.tenant_id, &epoch_id])
                 .await
                 .map_err(|e| StorageError::Backend(format!("assoc lookup: {}", e)))?;
             match row.as_ref().map(|r| r.get::<_, String>("status")) {
@@ -3957,8 +4199,7 @@ impl EpochStore for PostgresStorage {
             }
             let joined = tx
                 .execute(
-                    "UPDATE commits SET epoch_id = $1
-                     WHERE tenant_id = $2 AND id = $3 AND epoch_id IS DISTINCT FROM $1",
+                    keyed::SET_COMMIT_EPOCH,
                     &[&epoch_id, &self.tenant_id, &commit_id.as_bytes().as_slice()],
                 )
                 .await
@@ -3967,13 +4208,9 @@ impl EpochStore for PostgresStorage {
             // old full COUNT(*) per commit grew with the epoch). Sealing writes
             // the exact count.
             if joined > 0 {
-                tx.execute(
-                    "UPDATE epochs SET commit_count = commit_count + 1
-                     WHERE tenant_id = $1 AND id = $2",
-                    &[&self.tenant_id, &epoch_id],
-                )
-                .await
-                .map_err(|e| StorageError::Backend(format!("update commit_count: {}", e)))?;
+                tx.execute(keyed::COUNT_EPOCH_COMMIT, &[&self.tenant_id, &epoch_id])
+                    .await
+                    .map_err(|e| StorageError::Backend(format!("update commit_count: {}", e)))?;
             }
             tx.commit()
                 .await
@@ -4003,24 +4240,7 @@ impl SessionStore for PostgresStorage {
 
             client
                 .execute(
-                    "INSERT INTO sessions
-                     (tenant_id, id, agent_id, parent_id, scope_path, scope_branch,
-                      scope_namespace, status, created_at, ended_at, metadata, commit_count)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
-                             COALESCE(
-                                 (SELECT commit_count FROM sessions
-                                  WHERE tenant_id = $1 AND id = $2),
-                                 0))
-                     ON CONFLICT (tenant_id, id) DO UPDATE
-                       SET agent_id = EXCLUDED.agent_id,
-                           parent_id = EXCLUDED.parent_id,
-                           scope_path = EXCLUDED.scope_path,
-                           scope_branch = EXCLUDED.scope_branch,
-                           scope_namespace = EXCLUDED.scope_namespace,
-                           status = EXCLUDED.status,
-                           created_at = EXCLUDED.created_at,
-                           ended_at = EXCLUDED.ended_at,
-                           metadata = EXCLUDED.metadata",
+                    keyed::PUT_SESSION,
                     &[
                         &self.tenant_id,
                         &session.id,
@@ -4056,8 +4276,7 @@ impl SessionStore for PostgresStorage {
             // both pass a status check; exactly one ends it.
             let ended = client
                 .execute(
-                    "UPDATE sessions SET status = $1, ended_at = $2
-                     WHERE tenant_id = $3 AND id = $4 AND status = 'Active'",
+                    keyed::END_SESSION,
                     &[
                         &status.as_str(),
                         &ended_at.to_rfc3339(),
@@ -4071,10 +4290,7 @@ impl SessionStore for PostgresStorage {
                 return Ok(());
             }
             let exists = client
-                .query_opt(
-                    "SELECT 1 FROM sessions WHERE tenant_id = $1 AND id = $2",
-                    &[&self.tenant_id, &id],
-                )
+                .query_opt(keyed::SESSION_EXISTS, &[&self.tenant_id, &id])
                 .await
                 .map_err(|e| StorageError::Backend(format!("end session lookup: {}", e)))?;
             match exists {
@@ -4124,12 +4340,7 @@ impl SessionStore for PostgresStorage {
             let client = self.client().await?;
 
             let row = client
-                .query_opt(
-                    "SELECT id, agent_id, parent_id, scope_path, scope_branch, scope_namespace,
-                            status, created_at, ended_at, metadata
-                     FROM sessions WHERE tenant_id = $1 AND id = $2",
-                    &[&self.tenant_id, &id],
-                )
+                .query_opt(keyed::GET_SESSION, &[&self.tenant_id, &id])
                 .await
                 .map_err(|e| StorageError::Backend(format!("get session: {}", e)))?;
 
@@ -4165,10 +4376,7 @@ impl SessionStore for PostgresStorage {
                 .await
                 .map_err(|e| StorageError::Backend(format!("begin assoc: {e}")))?;
             let row = tx
-                .query_opt(
-                    "SELECT status FROM sessions WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
-                    &[&self.tenant_id, &session_id],
-                )
+                .query_opt(keyed::LOCK_SESSION, &[&self.tenant_id, &session_id])
                 .await
                 .map_err(|e| StorageError::Backend(format!("assoc lookup: {}", e)))?;
             match row.as_ref().map(|r| r.get::<_, String>("status")) {
@@ -4187,8 +4395,7 @@ impl SessionStore for PostgresStorage {
             }
             let joined = tx
                 .execute(
-                    "UPDATE commits SET session_id = $1
-                     WHERE tenant_id = $2 AND id = $3 AND session_id IS DISTINCT FROM $1",
+                    keyed::SET_COMMIT_SESSION,
                     &[
                         &session_id,
                         &self.tenant_id,
@@ -4198,15 +4405,11 @@ impl SessionStore for PostgresStorage {
                 .await
                 .map_err(|e| StorageError::Backend(format!("set commit session: {}", e)))?;
             if joined > 0 {
-                tx.execute(
-                    "UPDATE sessions SET commit_count = commit_count + 1
-                     WHERE tenant_id = $1 AND id = $2",
-                    &[&self.tenant_id, &session_id],
-                )
-                .await
-                .map_err(|e| {
-                    StorageError::Backend(format!("update session commit_count: {}", e))
-                })?;
+                tx.execute(keyed::COUNT_SESSION_COMMIT, &[&self.tenant_id, &session_id])
+                    .await
+                    .map_err(|e| {
+                        StorageError::Backend(format!("update session commit_count: {}", e))
+                    })?;
             }
             tx.commit()
                 .await
@@ -4394,10 +4597,7 @@ impl TaintStore for PostgresStorage {
             // unique index would force failures on re-activation;
             // we want explicit control here so the error is legible.
             let row = client
-                .query_opt(
-                    "SELECT resolved_at FROM taints WHERE tenant_id = $1 AND id = $2",
-                    &[&self.tenant_id, &id],
-                )
+                .query_opt(keyed::TAINT_RESOLVED_AT, &[&self.tenant_id, &id])
                 .await
                 .map_err(|e| StorageError::Backend(format!("resolve check: {e}")))?
                 .ok_or_else(|| StorageError::Backend(format!("taint {id} not found")))?;
@@ -4410,10 +4610,7 @@ impl TaintStore for PostgresStorage {
             let proof_owned = proof.map(str::to_string);
             client
                 .execute(
-                    "UPDATE taints
-                        SET resolved_at = $3, resolved_by = $4,
-                            resolved_reason = $5, resolved_proof = $6
-                      WHERE tenant_id = $1 AND id = $2",
+                    keyed::RESOLVE_TAINT,
                     &[
                         &self.tenant_id,
                         &id,
@@ -4570,10 +4767,7 @@ impl TaintStore for PostgresStorage {
         self.block_on(async {
             let client = self.client().await?;
             let row = client
-                .query_opt(
-                    "SELECT * FROM taints WHERE tenant_id = $1 AND id = $2",
-                    &[&self.tenant_id, &id],
-                )
+                .query_opt(keyed::GET_TAINT, &[&self.tenant_id, &id])
                 .await
                 .map_err(|e| StorageError::Backend(format!("get_taint: {e}")))?;
             match row {
@@ -4587,11 +4781,7 @@ impl TaintStore for PostgresStorage {
         self.block_on(async {
             let client = self.client().await?;
             client
-                .execute(
-                    "UPDATE taints SET commit_id = $3
-                      WHERE tenant_id = $1 AND id = $2 AND resolved_at IS NULL",
-                    &[&self.tenant_id, &id, &commit_id],
-                )
+                .execute(keyed::SET_TAINT_COMMIT, &[&self.tenant_id, &id, &commit_id])
                 .await
                 .map_err(|e| StorageError::Backend(format!("set_taint_commit_id: {e}")))?;
             Ok(())
@@ -4680,12 +4870,7 @@ async fn write_reminder<C: GenericClient>(
     let snoozed_until = reminder.snoozed_until.map(|t| t.to_rfc3339());
     client
         .execute(
-            "UPDATE reminders SET
-                title = $3, instructions = $4, commands = $5, refs = $6,
-                priority = $7, due_at = $8, schedule = $9, autonomous = $10,
-                created_by = $11, created_at = $12, status = $13,
-                snoozed_until = $14, executions = $15, tags = $16
-             WHERE tenant_id = $1 AND id = $2",
+            keyed::UPDATE_REMINDER,
             &[
                 &tenant_id,
                 &reminder.id,
@@ -4850,10 +5035,7 @@ impl agentstategraph_reminders::ReminderStore for PostgresStorage {
         self.block_on(async {
             let client = self.client().await?;
             let row = client
-                .query_opt(
-                    "SELECT * FROM reminders WHERE tenant_id = $1 AND id = $2",
-                    &[&self.tenant_id, &id],
-                )
+                .query_opt(keyed::GET_REMINDER, &[&self.tenant_id, &id])
                 .await
                 .map_err(|e| StorageError::Backend(format!("get reminder: {e}")))?;
             match row {
@@ -4903,10 +5085,7 @@ impl agentstategraph_reminders::ReminderStore for PostgresStorage {
                     .await
                     .map_err(|e| StorageError::Backend(format!("begin reminder update: {e}")))?;
                 let row = tx
-                    .query_opt(
-                        "SELECT * FROM reminders WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
-                        &[&self.tenant_id, &expected.id],
-                    )
+                    .query_opt(keyed::LOCK_REMINDER, &[&self.tenant_id, &expected.id])
                     .await
                     .map_err(|e| StorageError::Backend(format!("get reminder: {e}")))?;
                 let Some(row) = row else {
@@ -4935,10 +5114,7 @@ impl agentstategraph_reminders::ReminderStore for PostgresStorage {
         self.block_on(async {
             let client = self.client().await?;
             let n = client
-                .execute(
-                    "DELETE FROM reminders WHERE tenant_id = $1 AND id = $2",
-                    &[&self.tenant_id, &id],
-                )
+                .execute(keyed::DELETE_REMINDER, &[&self.tenant_id, &id])
                 .await
                 .map_err(|e| StorageError::Backend(format!("delete reminder: {e}")))?;
             Ok(n > 0)
@@ -5237,20 +5413,44 @@ mod tests {
     }
 
     /// Every index a plan (`EXPLAIN (FORMAT JSON)`'s `Plan`) reads, and a
-    /// sequential scan as `seq scan on <table>`, leaving out each recursive
-    /// query's starting row: that's one lookup, not one per step.
-    fn step_scans(plan: &serde_json::Value, scans: &mut Vec<String>) {
+    /// sequential scan as `seq scan on <table>`.
+    fn plan_scans(plan: &serde_json::Value, scans: &mut Vec<String>) {
         if let Some(index) = plan["Index Name"].as_str() {
             scans.push(index.to_string());
         }
         if plan["Node Type"] == "Seq Scan" {
             scans.push(format!("seq scan on {}", plan["Relation Name"]));
         }
-        let children = plan["Plans"].as_array().map_or(&[][..], Vec::as_slice);
-        let skip = usize::from(plan["Node Type"] == "Recursive Union");
-        for child in children.iter().skip(skip) {
-            step_scans(child, scans);
+        for child in plan["Plans"].as_array().map_or(&[][..], Vec::as_slice) {
+            plan_scans(child, scans);
         }
+    }
+
+    /// `TEST_DATABASE_URL`, with its search path set to `schema`. `None`
+    /// (the test skips) when it isn't set, and `ASG_REQUIRE_POSTGRES` turns
+    /// the skip into a failure.
+    fn test_url_in_schema(schema: &str) -> Option<String> {
+        let url = match std::env::var("TEST_DATABASE_URL") {
+            Ok(u) if !u.is_empty() => u,
+            _ => {
+                let required =
+                    std::env::var("ASG_REQUIRE_POSTGRES").is_ok_and(|v| !v.is_empty() && v != "0");
+                assert!(
+                    !required,
+                    "ASG_REQUIRE_POSTGRES is set, but TEST_DATABASE_URL isn't"
+                );
+                eprintln!("skip: TEST_DATABASE_URL not set");
+                return None;
+            }
+        };
+        Some(
+            if url.starts_with("postgres://") || url.starts_with("postgresql://") {
+                let sep = if url.contains('?') { '&' } else { '?' };
+                format!("{url}{sep}options=-c%20search_path%3D{schema}")
+            } else {
+                format!("{url} options='-c search_path={schema}'")
+            },
+        )
     }
 
     /// A line of 200 commits with a merge on top, for `storage`'s tenant:
@@ -5287,34 +5487,19 @@ mod tests {
         head
     }
 
-    /// Each step of both walks finds its commit by primary key, whatever the
-    /// statistics say: in a table never analyzed, and for a tenant newer
-    /// than its statistics. Through any other index, a step reads all of the
-    /// tenant's commits and the walk goes quadratic (see
-    /// [`LIST_COMMITS_DAG_SQL`]). Skipped unless `TEST_DATABASE_URL` is set;
-    /// `ASG_REQUIRE_POSTGRES` turns the skip into a failure.
+    /// Each step of both walks, and the row each starts from, finds its
+    /// commit by primary key, whatever the statistics say: in a table never
+    /// analyzed, and for a tenant newer than its statistics. Through any
+    /// other index, a step reads all of the tenant's commits and the walk
+    /// goes quadratic (see [`LIST_COMMITS_DAG_SQL`]). Skipped unless
+    /// `TEST_DATABASE_URL` is set; `ASG_REQUIRE_POSTGRES` turns the skip into
+    /// a failure.
     #[test]
     fn walk_steps_find_commits_by_primary_key_whatever_the_statistics() {
-        let url = match std::env::var("TEST_DATABASE_URL") {
-            Ok(u) if !u.is_empty() => u,
-            _ => {
-                let required =
-                    std::env::var("ASG_REQUIRE_POSTGRES").is_ok_and(|v| !v.is_empty() && v != "0");
-                assert!(
-                    !required,
-                    "ASG_REQUIRE_POSTGRES is set, but TEST_DATABASE_URL isn't"
-                );
-                eprintln!("skip: TEST_DATABASE_URL not set");
-                return;
-            }
-        };
         // A schema of its own, so its tables start without statistics.
         let schema = format!("walk_plan_{}", uuid::Uuid::new_v4().simple());
-        let in_schema = if url.starts_with("postgres://") || url.starts_with("postgresql://") {
-            let sep = if url.contains('?') { '&' } else { '?' };
-            format!("{url}{sep}options=-c%20search_path%3D{schema}")
-        } else {
-            format!("{url} options='-c search_path={schema}'")
+        let Some(in_schema) = test_url_in_schema(&schema) else {
+            return;
         };
         let rt = tokio::runtime::Runtime::new().unwrap();
         let admin = rt.block_on(async {
@@ -5344,11 +5529,11 @@ mod tests {
                     .unwrap();
                 let plan: serde_json::Value = row.get(0);
                 let mut scans = Vec::new();
-                step_scans(&plan[0]["Plan"], &mut scans);
+                plan_scans(&plan[0]["Plan"], &mut scans);
                 assert!(!scans.is_empty(), "{when}, {name}: {plan}");
                 assert!(
                     scans.iter().all(|s| s == "commits_pkey"),
-                    "{when}, {name} steps read more than the primary key: {scans:?}"
+                    "{when}, {name} reads more than the primary key: {scans:?}"
                 );
             }
         };
@@ -5363,5 +5548,267 @@ mod tests {
 
         drop((early, late));
         sql(&format!("DROP SCHEMA {schema} CASCADE"));
+    }
+
+    /// Each scan of `table` in a plan (`EXPLAIN (FORMAT JSON)`'s `Plan`), as
+    /// the index it reads (`seq scan` for none) and the condition it seeks
+    /// with. A bitmap scan counts as each of its index scans.
+    fn table_scans(plan: &serde_json::Value, table: &str, scans: &mut Vec<(String, String)>) {
+        fn index_scan(plan: &serde_json::Value) -> (String, String) {
+            let field = |name: &str| plan[name].as_str().unwrap_or_default().to_string();
+            (field("Index Name"), field("Index Cond"))
+        }
+        fn bitmap_index_scans(plan: &serde_json::Value, scans: &mut Vec<(String, String)>) {
+            if plan["Node Type"] == "Bitmap Index Scan" {
+                scans.push(index_scan(plan));
+            }
+            for child in plan["Plans"].as_array().map_or(&[][..], Vec::as_slice) {
+                bitmap_index_scans(child, scans);
+            }
+        }
+        if plan["Relation Name"] == table {
+            match plan["Node Type"].as_str() {
+                Some("Seq Scan") => scans.push(("seq scan".into(), String::new())),
+                Some("Index Scan" | "Index Only Scan") => scans.push(index_scan(plan)),
+                Some("Bitmap Heap Scan") => bitmap_index_scans(plan, scans),
+                _ => {}
+            }
+        }
+        for child in plan["Plans"].as_array().map_or(&[][..], Vec::as_slice) {
+            table_scans(child, table, scans);
+        }
+    }
+
+    /// 2,000 rows of each kind the keyed lookups read, for `tenant`, with
+    /// commits from transaction `first_xid` on. That's enough rows that a
+    /// plan reading all of a tenant's costs clearly more than a seek, so the
+    /// planner has one right answer whatever the statistics.
+    fn keyed_plan_rows(tenant: &str, first_xid: i64) -> String {
+        format!(
+            "INSERT INTO commits (tenant_id, id, data, timestamp, xid, session_id)
+             SELECT '{tenant}', sha256(('{tenant} c' || i)::bytea),
+                    jsonb_build_object('n', i, 'pad', repeat('x', 400)),
+                    now() - make_interval(secs => 2000 - i), {first_xid} + i,
+                    CASE WHEN i % 50 = 0 THEN 'session ' || i / 50 END
+             FROM generate_series(1, 2000) i;
+             INSERT INTO objects (tenant_id, id, data)
+             SELECT '{tenant}', sha256(('{tenant} o' || i)::bytea),
+                    jsonb_build_object('n', i, 'pad', repeat('y', 200))
+             FROM generate_series(1, 2000) i;
+             INSERT INTO namespace_commits (tenant_id, namespace, commit_id)
+             SELECT '{tenant}', 'default', sha256(('{tenant} c' || i)::bytea)
+             FROM generate_series(1, 2000) i;
+             INSERT INTO leaf_rows (tenant_id, namespace, ref, path, value)
+             SELECT '{tenant}', 'default', 'main', '/p/' || i, 'v' || i
+             FROM generate_series(1, 2000) i;
+             INSERT INTO epochs (tenant_id, id, created_at, status, namespace)
+             SELECT '{tenant}', 'epoch ' || i, now()::text,
+                    CASE WHEN i % 10 = 0 THEN 'Active' ELSE 'Sealed' END, 'default'
+             FROM generate_series(1, 2000) i;
+             INSERT INTO sessions (tenant_id, id, agent_id, created_at, status)
+             SELECT '{tenant}', 'session ' || i, 'agent/' || i % 7, now()::text,
+                    CASE WHEN i % 10 = 0 THEN 'Active' ELSE 'Ended' END
+             FROM generate_series(1, 2000) i;
+             INSERT INTO taints (tenant_id, id, path, name, kind, effect, reason, agent_id,
+                                 created_at, resolved_at)
+             SELECT '{tenant}', 'taint ' || i, '/p/' || i % 300, 'n' || i, 'k' || i % 5,
+                    'warn', 'r', 'agent/x', now()::text,
+                    CASE WHEN i % 3 = 0 THEN NULL ELSE now()::text END
+             FROM generate_series(1, 2000) i;
+             INSERT INTO reminders (tenant_id, id, title, instructions, due_at, created_by,
+                                    created_at, status, priority)
+             SELECT '{tenant}', 'reminder ' || i, 't', 'i', now()::text, 'agent/' || i % 5,
+                    now()::text, CASE WHEN i % 4 = 0 THEN 'pending' ELSE 'done' END, i % 5
+             FROM generate_series(1, 2000) i;
+             INSERT INTO asg_history_cursor (tenant_id, xid, commit_id, folded)
+             VALUES ('{tenant}', {first_xid} + 1000, sha256('{tenant} c1000'::bytea), 1000);"
+        )
+    }
+
+    /// Every statement in [`keyed`] seeks its rows by primary key, whatever
+    /// the statistics say: in tables never analyzed, for a tenant newer than
+    /// the statistics, and analyzed. Through any other index, or with the key
+    /// as a filter, a lookup reads all of the tenant's rows. Skipped unless
+    /// `TEST_DATABASE_URL` is set; `ASG_REQUIRE_POSTGRES` turns the skip into
+    /// a failure.
+    #[test]
+    fn keyed_lookups_seek_by_primary_key_whatever_the_statistics() {
+        // A schema of its own, so its tables start without statistics.
+        let schema = format!("keyed_plan_{}", uuid::Uuid::new_v4().simple());
+        let Some(in_schema) = test_url_in_schema(&schema) else {
+            return;
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let admin = rt.block_on(async {
+            let (client, conn) = tokio_postgres::connect(&in_schema, tokio_postgres::NoTls)
+                .await
+                .expect("admin connect");
+            tokio::spawn(conn);
+            client
+        });
+        let sql = |sql: &str| rt.block_on(admin.batch_execute(sql)).unwrap();
+        sql(&format!("CREATE SCHEMA {schema}"));
+        // The storage makes the tables. Statistics come only from the test's
+        // own ANALYZE.
+        drop(PostgresStorage::connect_tenant_blocking(&in_schema, "early", 1).unwrap());
+        for table in TENANT_TABLES {
+            sql(&format!(
+                "ALTER TABLE {table} SET (autovacuum_enabled = false)"
+            ));
+        }
+        sql(GC_MARK_TABLES);
+        let analyze = || {
+            for table in TENANT_TABLES {
+                sql(&format!("ANALYZE {table}"));
+            }
+        };
+
+        // Each statement is prepared and run once, as the storage runs it,
+        // so the plan is made for the values given. In a table never
+        // analyzed, a delete by a list of keys may still filter on the list
+        // (see [`keyed`]), but it reads the primary key.
+        let seek_by_primary_key = |when: &str, tenant: &str, analyzed: bool| {
+            let t = format!("'{tenant}'");
+            let ids = |kind: &str| {
+                let ids: Vec<String> = (1..=20)
+                    .map(|i| format!("sha256('{tenant} {kind}{}'::bytea)", i * 97))
+                    .collect();
+                format!("ARRAY[{}]", ids.join(", "))
+            };
+            let (commits, objects) = (ids("c"), ids("o"));
+            let commit = format!("sha256('{tenant} c1500'::bytea)");
+            let leaves = "ARRAY['/p/7', '/p/77', '/p/777']";
+            let (epoch, session) = ("'epoch 1500'", "'session 1500'");
+            let (taint, reminder) = ("'taint 1500'", "'reminder 1500'");
+            let null = "NULL";
+            macro_rules! case {
+                ($name:ident, $table:literal, $key:literal, [$($arg:expr),* $(,)?]) => {
+                    (stringify!($name), keyed::$name, $table, $key, [$($arg.to_string()),*].join(", "))
+                };
+            }
+            let cases = [
+                case!(GET_COMMIT, "commits", "id", [t, commit]),
+                case!(HAS_COMMIT, "commits", "id", [t, commit]),
+                case!(COMMIT_DISTILLED, "commits", "id", [t, commit]),
+                case!(SET_COMMIT_EPOCH, "commits", "id", [epoch, t, commit]),
+                case!(SET_COMMIT_SESSION, "commits", "id", [session, t, commit]),
+                case!(GET_OBJECTS, "objects", "id", [t, objects]),
+                case!(GC_MARK_SEED, "objects", "id", [t, objects]),
+                case!(GC_MARK_ROUND, "objects", "id", [t, 1000]),
+                case!(GC_SWEEP_DELETE, "objects", "id", [t, objects, "now()"]),
+                case!(
+                    NAMESPACE_INDEX_HAS,
+                    "namespace_commits",
+                    "commit_id",
+                    [t, "'default'", commits]
+                ),
+                case!(
+                    DELETE_LEAVES,
+                    "leaf_rows",
+                    "path",
+                    [t, "'default'", "'main'", leaves]
+                ),
+                case!(
+                    SEAL_EPOCH,
+                    "epochs",
+                    "id",
+                    [null, null, null, null, null, t, epoch]
+                ),
+                case!(EPOCH_EXISTS, "epochs", "id", [t, epoch]),
+                case!(
+                    ASSIGN_EPOCH_NAMESPACE,
+                    "epochs",
+                    "id",
+                    ["'default'", t, epoch]
+                ),
+                case!(GET_EPOCH, "epochs", "id", [t, epoch]),
+                case!(ARCHIVE_EPOCH, "epochs", "id", [t, epoch]),
+                case!(LOCK_EPOCH, "epochs", "id", [t, epoch]),
+                case!(COUNT_EPOCH_COMMIT, "epochs", "id", [t, epoch]),
+                case!(
+                    PUT_SESSION,
+                    "sessions",
+                    "id",
+                    [
+                        t, session, null, null, null, null, null, null, null, null, null
+                    ]
+                ),
+                case!(END_SESSION, "sessions", "id", [null, null, t, session]),
+                case!(SESSION_EXISTS, "sessions", "id", [t, session]),
+                case!(GET_SESSION, "sessions", "id", [t, session]),
+                case!(LOCK_SESSION, "sessions", "id", [t, session]),
+                case!(COUNT_SESSION_COMMIT, "sessions", "id", [t, session]),
+                case!(TAINT_RESOLVED_AT, "taints", "id", [t, taint]),
+                case!(
+                    RESOLVE_TAINT,
+                    "taints",
+                    "id",
+                    [t, taint, null, null, null, null]
+                ),
+                case!(GET_TAINT, "taints", "id", [t, taint]),
+                case!(SET_TAINT_COMMIT, "taints", "id", [t, taint, null]),
+                case!(
+                    UPDATE_REMINDER,
+                    "reminders",
+                    "id",
+                    [
+                        t, reminder, null, null, null, null, null, null, null, null, null, null,
+                        null, null, null, null
+                    ]
+                ),
+                case!(GET_REMINDER, "reminders", "id", [t, reminder]),
+                case!(LOCK_REMINDER, "reminders", "id", [t, reminder]),
+                case!(DELETE_REMINDER, "reminders", "id", [t, reminder]),
+            ];
+            let mut wrong = Vec::new();
+            for (name, statement, table, key, args) in cases {
+                sql(&format!("PREPARE keyed AS {statement}"));
+                let row = rt
+                    .block_on(
+                        admin.query_one(
+                            &format!("EXPLAIN (FORMAT JSON) EXECUTE keyed({args})"),
+                            &[],
+                        ),
+                    )
+                    .unwrap();
+                sql("DEALLOCATE keyed");
+                let plan: serde_json::Value = row.get(0);
+                let mut scans = Vec::new();
+                table_scans(&plan[0]["Plan"], table, &mut scans);
+                let (primary_key, seek) = (format!("{table}_pkey"), format!("({key} = "));
+                let must_seek = analyzed || !matches!(name, "DELETE_LEAVES" | "GC_SWEEP_DELETE");
+                let seeks = !scans.is_empty()
+                    && scans.iter().all(|(index, cond)| {
+                        *index == primary_key && (cond.contains(&seek) || !must_seek)
+                    });
+                if !seeks {
+                    wrong.push(format!("{when}, {name}: {scans:?}"));
+                }
+            }
+            wrong
+        };
+
+        let mut wrong = Vec::new();
+        sql(&keyed_plan_rows("early", 1_000));
+        wrong.extend(seek_by_primary_key("never analyzed", "early", false));
+
+        analyze();
+        sql(&keyed_plan_rows("late", 900_000));
+        wrong.extend(seek_by_primary_key(
+            "analyzed before the tenant",
+            "late",
+            true,
+        ));
+
+        analyze();
+        wrong.extend(seek_by_primary_key("analyzed", "late", true));
+
+        sql(&format!("DROP SCHEMA {schema} CASCADE"));
+        assert!(
+            wrong.is_empty(),
+            "{} lookups don't seek by primary key:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
     }
 }
