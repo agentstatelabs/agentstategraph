@@ -26,9 +26,13 @@ impl AgentStateGraphServer {
             expires_at: parse_optional_rfc3339(p.expires.as_deref()),
             propagate: p.propagate.unwrap_or(true),
             metadata: agentstategraph_taint::TaintMetadata::new(),
-            agent_id: p.agent_id,
+            agent_id: p.agent_id.clone(),
         };
-        match self.repo.taint(&p.r#ref, &p.path, params) {
+        let repo = match self.handle_as(None, &p.agent_id) {
+            Ok(repo) => repo,
+            Err(e) => return serde_json::json!({ "error": e }).to_string(),
+        };
+        match repo.taint(&p.r#ref, &p.path, params) {
             Ok(id) => serde_json::json!({ "ok": true, "id": id }).to_string(),
             Err(e) => serde_json::json!({ "error": e.to_string() }).to_string(),
         }
@@ -38,9 +42,13 @@ impl AgentStateGraphServer {
         let params = agentstategraph_taint::UntaintParams {
             reason: p.reason,
             proof: p.proof,
-            agent_id: p.agent_id,
+            agent_id: p.agent_id.clone(),
         };
-        match self.repo.untaint(&p.r#ref, &p.path, &p.name, params) {
+        let repo = match self.handle_as(None, &p.agent_id) {
+            Ok(repo) => repo,
+            Err(e) => return serde_json::json!({ "error": e }).to_string(),
+        };
+        match repo.untaint(&p.r#ref, &p.path, &p.name, params) {
             Ok(()) => serde_json::json!({ "ok": true }).to_string(),
             Err(e) => serde_json::json!({ "error": e.to_string() }).to_string(),
         }
@@ -54,9 +62,13 @@ impl AgentStateGraphServer {
             authorized_agents: p.authorized_agents,
             expires_at: parse_optional_rfc3339(p.expires.as_deref()),
             propagate: p.propagate.unwrap_or(true),
-            agent_id: p.agent_id,
+            agent_id: p.agent_id.clone(),
         };
-        match self.repo.quarantine(&p.r#ref, &p.path, params) {
+        let repo = match self.handle_as(None, &p.agent_id) {
+            Ok(repo) => repo,
+            Err(e) => return serde_json::json!({ "error": e }).to_string(),
+        };
+        match repo.quarantine(&p.r#ref, &p.path, params) {
             Ok(id) => serde_json::json!({ "ok": true, "id": id }).to_string(),
             Err(e) => serde_json::json!({ "error": e.to_string() }).to_string(),
         }
@@ -66,9 +78,13 @@ impl AgentStateGraphServer {
         let params = agentstategraph_taint::UntaintParams {
             reason: p.reason,
             proof: p.proof,
-            agent_id: p.agent_id,
+            agent_id: p.agent_id.clone(),
         };
-        match self.repo.unquarantine(&p.r#ref, &p.path, &p.name, params) {
+        let repo = match self.handle_as(None, &p.agent_id) {
+            Ok(repo) => repo,
+            Err(e) => return serde_json::json!({ "error": e }).to_string(),
+        };
+        match repo.unquarantine(&p.r#ref, &p.path, &p.name, params) {
             Ok(()) => serde_json::json!({ "ok": true }).to_string(),
             Err(e) => serde_json::json!({ "error": e.to_string() }).to_string(),
         }
@@ -89,9 +105,13 @@ impl AgentStateGraphServer {
             expires_at: parse_optional_rfc3339(p.expires.as_deref()),
             severity: parse_taint_severity(p.severity.as_deref()),
             propagate: p.propagate.unwrap_or(true),
-            agent_id: p.agent_id,
+            agent_id: p.agent_id.clone(),
         };
-        match self.repo.watch_path(&p.r#ref, &p.path, params) {
+        let repo = match self.handle_as(None, &p.agent_id) {
+            Ok(repo) => repo,
+            Err(e) => return serde_json::json!({ "error": e }).to_string(),
+        };
+        match repo.watch_path(&p.r#ref, &p.path, params) {
             Ok(id) => serde_json::json!({ "ok": true, "id": id }).to_string(),
             Err(e) => serde_json::json!({ "error": e.to_string() }).to_string(),
         }
@@ -100,9 +120,13 @@ impl AgentStateGraphServer {
     pub(super) fn impl_unwatch(&self, p: WatchRemoveParams) -> String {
         let params = agentstategraph_taint::UnwatchParams {
             reason: p.reason,
-            agent_id: p.agent_id,
+            agent_id: p.agent_id.clone(),
         };
-        match self.repo.unwatch(&p.r#ref, &p.path, &p.name, params) {
+        let repo = match self.handle_as(None, &p.agent_id) {
+            Ok(repo) => repo,
+            Err(e) => return serde_json::json!({ "error": e }).to_string(),
+        };
+        match repo.unwatch(&p.r#ref, &p.path, &p.name, params) {
             Ok(()) => serde_json::json!({ "ok": true }).to_string(),
             Err(e) => serde_json::json!({ "error": e.to_string() }).to_string(),
         }
@@ -119,10 +143,11 @@ impl AgentStateGraphServer {
             }
             None => None,
         };
-        match self
-            .repo
-            .list_taints(p.path.as_deref(), kind, p.include_expired.unwrap_or(false))
-        {
+        let repo = match self.handle(None) {
+            Ok(repo) => repo,
+            Err(e) => return serde_json::json!({ "error": e }).to_string(),
+        };
+        match repo.list_taints(p.path.as_deref(), kind, p.include_expired.unwrap_or(false)) {
             Ok(mut list) => {
                 if let Some(effect) = p.effect.as_deref().and_then(parse_taint_effect) {
                     list.retain(|t| t.effect == effect);
@@ -136,7 +161,11 @@ impl AgentStateGraphServer {
     pub(super) fn impl_check_taint(&self, p: CheckTaintParams) -> String {
         let agent_id = p.agent_id.as_deref().unwrap_or("");
         let confidence = p.confidence.unwrap_or(1.0);
-        match self.repo.check_taint(&p.path, agent_id, confidence) {
+        let repo = match self.handle_as(None, agent_id) {
+            Ok(repo) => repo,
+            Err(e) => return serde_json::json!({ "error": e }).to_string(),
+        };
+        match repo.check_taint(&p.path, confidence) {
             Ok(c) => serde_json::json!({ "ok": true, "check": c }).to_string(),
             Err(e) => serde_json::json!({ "error": e.to_string() }).to_string(),
         }
@@ -166,10 +195,14 @@ impl AgentStateGraphServer {
             .clone()
             .unwrap_or_else(|| proposal.agent_id.clone());
         let confidence = p.confidence.unwrap_or(1.0);
+        let repo = match self.handle_as(None, &agent_id) {
+            Ok(repo) => repo,
+            Err(e) => return serde_json::json!({ "error": e }).to_string(),
+        };
         let mut taint_status = Vec::new();
         let mut can_proceed = !matches!(decision, Decision::Deny { .. });
         for path in &p.affected_paths {
-            match self.repo.check_taint(path, &agent_id, confidence) {
+            match repo.check_taint(path, confidence) {
                 Ok(c) => {
                     if !c.can_write {
                         can_proceed = false;

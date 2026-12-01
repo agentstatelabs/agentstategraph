@@ -84,10 +84,34 @@ async fn failed_tool_calls_are_error_results() {
         CommitOptions::new("seed", IntentCategory::Checkpoint, "seed"),
     )
     .unwrap();
-    // A destructive speculation, which the default fail-safe refuses.
-    let handle = repo.speculate("main", None).unwrap();
-    repo.spec_delete(handle, "/victim").unwrap();
     let (client, server) = connect(Arc::clone(&repo)).await;
+    // A destructive speculation, which the default fail-safe refuses. It's
+    // made through the tools: a speculation belongs to the caller that made
+    // it, and the plain repository's would be no tool call's.
+    let made = client
+        .call_tool(call(
+            "agentstategraph_speculate",
+            serde_json::json!({ "from": "main" }),
+        ))
+        .await
+        .unwrap();
+    let handle_id: u64 = text(&made)
+        .split("handle_id=")
+        .nth(1)
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|id| id.parse().ok())
+        .unwrap_or_else(|| panic!("{}", text(&made)));
+    let modified = client
+        .call_tool(call(
+            "agentstategraph_spec_modify",
+            serde_json::json!({
+                "handle_id": handle_id,
+                "operations": [{ "op": "delete", "path": "/victim" }],
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_ne!(modified.is_error, Some(true), "{}", text(&modified));
 
     let found = client
         .call_tool(call(
@@ -110,7 +134,7 @@ async fn failed_tool_calls_are_error_results() {
         .call_tool(call(
             "agentstategraph_commit_spec",
             serde_json::json!({
-                "handle_id": handle.id(),
+                "handle_id": handle_id,
                 "intent_category": "Refine",
                 "intent_description": "delete the victim",
             }),

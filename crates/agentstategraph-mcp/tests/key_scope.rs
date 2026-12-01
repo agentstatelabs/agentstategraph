@@ -41,8 +41,9 @@ fn opts(desc: &str) -> CommitOptions {
 }
 
 /// A store with data in the default namespace and in `team-a`, served to the
-/// test keys. Returns the base URL and the default namespace's head commit.
-async fn serve() -> (String, String) {
+/// test keys. Returns the base URL and the head commits of the default
+/// namespace and of `team-a`.
+async fn serve() -> (String, String, String) {
     let repo = Arc::new(Repository::new(Box::new(
         SqliteStorage::in_memory().expect("in-memory sqlite"),
     )));
@@ -55,6 +56,7 @@ async fn serve() -> (String, String) {
     team.set_json("main", "/x", &json!("team data"), opts("team"))
         .unwrap();
     let head = repo.head("main").unwrap().to_hex();
+    let team_head = team.head("main").unwrap().to_hex();
 
     let mgr = TenantManager::multi_tenant_for(Arc::clone(&repo), None, "acme").unwrap();
     mgr.register_key(key(ADMIN, "admin", None, true)).unwrap();
@@ -76,7 +78,7 @@ async fn serve() -> (String, String) {
         .await
         .unwrap();
     });
-    (format!("http://{addr}"), head)
+    (format!("http://{addr}"), head, team_head)
 }
 
 async fn get(base: &str, key: &str, path: &str) -> (u16, String) {
@@ -91,7 +93,7 @@ async fn get(base: &str, key: &str, path: &str) -> (u16, String) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_key_for_another_tenant_is_refused() {
-    let (base, _) = serve().await;
+    let (base, _, _) = serve().await;
     let (status, body) = get(&base, OTHER_TENANT_KEY, "/api/stats/main").await;
     assert_eq!(status, 403);
     assert!(
@@ -105,7 +107,7 @@ async fn a_key_for_another_tenant_is_refused() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_namespace_bound_key_reads_and_writes_only_its_namespace() {
-    let (base, _) = serve().await;
+    let (base, _, _) = serve().await;
     let (status, body) = get(&base, TEAM_KEY, "/api/state/main?path=/x").await;
     assert_eq!((status, body.as_str()), (200, r#""team data""#));
     let (status, body) = get(&base, TEAM_KEY, "/api/state/main?path=/secret").await;
@@ -140,18 +142,25 @@ async fn a_namespace_bound_key_reads_and_writes_only_its_namespace() {
     );
 }
 
-/// Commit ids resolve over every commit in the store, so they would reach
-/// other namespaces' state.
+/// A key bound to a namespace names its own namespace's commits by id or
+/// prefix, and another namespace's read as not found (DESIGN.md Plan F
+/// t-005, t-007). It used to be limited to branch names, since a commit id
+/// resolved over the whole store.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_namespace_bound_key_cant_name_commits() {
-    let (base, head) = serve().await;
+async fn a_namespace_bound_key_names_only_its_namespaces_commits() {
+    let (base, head, team_head) = serve().await;
     for spec in [head.clone(), format!("sg_{head}"), head[..12].to_string()] {
         let (status, body) = get(&base, TEAM_KEY, &format!("/api/state/{spec}?path=/secret")).await;
-        assert_eq!(status, 403, "{spec}: {body}");
-        assert!(body.contains("only branch names"), "{spec}: {body}");
+        assert_eq!(status, 404, "{spec}: {body}");
+        assert!(body.contains("commit_not_found"), "{spec}: {body}");
         assert!(!body.contains("default data"));
     }
-    // The same commit id works for a key without a namespace.
+    for spec in [team_head.clone(), team_head[..12].to_string()] {
+        let (status, body) = get(&base, TEAM_KEY, &format!("/api/state/{spec}?path=/x")).await;
+        assert_eq!((status, body.as_str()), (200, r#""team data""#), "{spec}");
+    }
+    // A key without a namespace reads any namespace's commit by id, as it
+    // did.
     let (status, body) = get(
         &base,
         DEFAULT_KEY,
@@ -159,11 +168,18 @@ async fn a_namespace_bound_key_cant_name_commits() {
     )
     .await;
     assert_eq!((status, body.as_str()), (200, r#""default data""#));
+    let (status, body) = get(
+        &base,
+        DEFAULT_KEY,
+        &format!("/api/state/{team_head}?path=/x"),
+    )
+    .await;
+    assert_eq!((status, body.as_str()), (200, r#""team data""#));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn store_wide_endpoints_refuse_a_namespace_bound_key() {
-    let (base, _) = serve().await;
+    let (base, _, _) = serve().await;
     for path in ["/api/gc/dry-run", "/api/history"] {
         let (status, body) = get(&base, TEAM_KEY, path).await;
         assert_eq!(status, 403, "{path}: {body}");
@@ -182,7 +198,7 @@ async fn store_wide_endpoints_refuse_a_namespace_bound_key() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn admins_create_namespace_bound_keys_for_this_tenant_by_default() {
-    let (base, _) = serve().await;
+    let (base, _, _) = serve().await;
     let client = reqwest::Client::new();
     let create = |body: serde_json::Value| {
         client

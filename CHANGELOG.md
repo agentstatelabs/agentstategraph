@@ -65,9 +65,23 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   - **No `permit` applying now means no decision** (`NoPolicyMatch`); the CLI runner returned a deny. A `forbid` that errors fails the evaluation. A `permit` that errors is skipped.
   - **The CLI runner is deprecated.** It's kept as `CedarEvaluator::new_with_path`, and `with_timeout` applies only to it.
 - **A handle can't name the control refs at all** (t-005). `_control…` holds every namespace's taints, reminders and epochs, so reading it is refused with `ReservedRef` too, wherever a ref is named. `ScopedRepo::history_report` drops its `namespace` argument: it reports the handle's namespace, as `Action::Read`, or `Action::Admin` with `store`.
+- **The MCP and HTTP servers act through a `ScopedRepo` per call** (DESIGN.md Plan F t-007), instead of a fork of the repository per namespace.
+  - **MCP.** Each tool call builds a `CallContext` from the `namespace` it names, the server's active session and epoch, and its agent: `mcp-agent`, or the `agent_id` the taint, quarantine, watch and taint-check tools are given. A speculation is found again in the namespace it was made in. What changes for a client:
+    - a call naming a namespace other than the active session's is refused (`invalid_context`), where a fork acted in the session's namespace whatever the call named;
+    - `agentstategraph_set` and the other write tools can't change `/policies` (`reserved_path`), and the policy tools still write there;
+    - the `_control…` refs can't be named.
+
+    Sync, `cross_namespace_merge`, the session tools, the history report, and the plan, policy and reminder stores stay on the repository.
+  - **HTTP.** Each request builds a context from its key, through `auth::Caller` (in the request's extensions, from `TenantManager::caller`):
+    - the principal its commits record is the key's id, or the agent with auth off;
+    - the agent is the key's `commit_agent_id`, else the request's `agent`;
+    - the namespace is the key's `namespace_id`.
+
+    A key bound to a namespace now names its own namespace's commits by id or prefix, and another namespace's read as not found (`404 commit_not_found`), where every commit id got `403 commit_ref_not_allowed`. The handlers keep the key rules: GC, the history report and sync are refused to such keys, and `Migrate` needs `can_migrate`. `denied` answers `403`, and `invalid_context` `400`.
+  - The FFI and the language bindings are unchanged.
 - **`SpeculationManager`'s public methods act only on speculations without an owner,** which are the only kind a plain `Repository` makes. `list` leaves out the ones scoped handles own, and `count` still counts all of them. Code that drives a `SpeculationManager` directly sees no change.
 
-Not in this release: sync through a guarded repository, and the MCP, HTTP, FFI and binding surfaces, which still use `fork_namespace` per call (t-007). Taints and reminders don't record a namespace, so a handle still lists every namespace's. `TaskStore` and `PolicyStore` take a `Repository`, so they still write in its namespace.
+Not in this release: sync through a guarded repository, and a scoped handle in the FFI and the language bindings, which still offer `fork_namespace` (t-007 moved only the MCP and HTTP servers). Taints and reminders don't record a namespace, so a handle still lists every namespace's. `TaskStore` and `PolicyStore` take a `Repository`, so they still write in its namespace.
 
 ### Fixed
 - **Postgres history walks stay linear, whatever the table's statistics say.** `list_commits_dag` and `list_commits` looked each parent up through the `data -> 'id'` index, and the plan for that lookup depended on the statistics. Every step read all of the tenant's commits when there were no statistics for that index (a table not analyzed since schema version 2 added it, or one just loaded), and when the statistics were older than the tenant. A walk of 100,000 commits took about 150 s that way, and 246 s for a second tenant. Sync's missing-set computation walks whole histories. Each step now looks its parent up by primary key, in a form no statistics talk the planner out of: 1.6 s for 100,000 commits and 3.4 s for 200,000. The schema is unchanged.
