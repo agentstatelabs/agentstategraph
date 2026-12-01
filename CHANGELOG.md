@@ -56,6 +56,9 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 Not in this release: a policy-backed authorizer with in-process Cedar (t-004), sync through a guarded repository, and the MCP, HTTP, FFI and binding surfaces, which still use `fork_namespace` per call (t-007). Taints and reminders don't record a namespace, so a handle still lists every namespace's. `TaskStore` and `PolicyStore` take a `Repository`, so they still write in its namespace.
 
+### Fixed
+- **Postgres history walks stay linear, whatever the table's statistics say.** `list_commits_dag` and `list_commits` looked each parent up through the `data -> 'id'` index, and the plan for that lookup depended on the statistics. Every step read all of the tenant's commits when there were no statistics for that index (a table not analyzed since schema version 2 added it, or one just loaded), and when the statistics were older than the tenant. A walk of 100,000 commits took about 150 s that way, and 246 s for a second tenant. Sync's missing-set computation walks whole histories. Each step now looks its parent up by primary key, in a form no statistics talk the planner out of: 1.6 s for 100,000 commits and 3.4 s for 200,000. The schema is unchanged.
+
 ## [v1.7.0] — 2026-11-27
 
 Taints, epochs and reminders can commit as a caller, so their commits carry its device too, as plan and policy commits have since 1.6.0 (DESIGN.md Plan F). Nothing existing changes.
