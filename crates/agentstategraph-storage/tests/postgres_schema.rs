@@ -106,7 +106,6 @@ fn an_older_database_is_upgraded_once_and_then_left_alone() {
         &db,
         "DROP TABLE asg_schema;
          ALTER TABLE epochs DROP COLUMN seal_hash;
-         DROP INDEX idx_commits_data_id;
          ALTER TABLE commits DROP COLUMN xid;
          DROP TABLE asg_history_cursor, asg_history_commit_rollup, asg_history_milestone,
                     leaf_rows, leaf_index_refs, gc_pending_roots, commit_traces,
@@ -133,7 +132,7 @@ fn an_older_database_is_upgraded_once_and_then_left_alone() {
             &db,
             "SELECT version::BIGINT FROM asg_schema WHERE component = 'postgres'"
         ),
-        8,
+        9,
         "the upgrade stamps the schema version"
     );
     assert_eq!(
@@ -141,8 +140,8 @@ fn an_older_database_is_upgraded_once_and_then_left_alone() {
             &db,
             "SELECT compatible_from::BIGINT FROM asg_schema WHERE component = 'postgres'"
         ),
-        7,
-        "and the oldest version a build must understand: version 8 only adds"
+        9,
+        "and the oldest version a build must understand: version 9 drops an index older builds walk through"
     );
     // Rows from before the exact column read as before, and new ones can
     // hold U+0000.
@@ -242,6 +241,67 @@ fn fresh_database(url: &str) -> (String, String) {
     let db = with_database(url, &name);
     drop(PostgresStorage::connect_tenant_blocking(&db, "t", 2).unwrap());
     (db, name)
+}
+
+#[test]
+fn a_version_8_database_loses_the_walk_index_and_needs_version_9() {
+    let Some(url) = url() else { return };
+    let (db, name) = fresh_database(&url);
+
+    // As version 8 left it: with the index on `data -> 'id'` that walks
+    // looked parents up through before, stamped as an expand.
+    admin(
+        &db,
+        "CREATE INDEX idx_commits_data_id ON commits USING hash ((data -> 'id'));
+         UPDATE asg_schema SET version = 8, compatible_from = 7 WHERE component = 'postgres';",
+    );
+    let index = |db: &str| {
+        query_one_i64(
+            db,
+            "SELECT COUNT(*) FROM pg_indexes WHERE indexname = 'idx_commits_data_id'",
+        )
+    };
+    assert_eq!(index(&db), 1);
+
+    let storage = PostgresStorage::connect_tenant_blocking(&db, "t", 2).unwrap();
+    assert_eq!(index(&db), 0, "version 9 drops the index");
+    assert_eq!(
+        query_one_i64(
+            &db,
+            "SELECT (version * 100 + compatible_from)::BIGINT FROM asg_schema
+             WHERE component = 'postgres'"
+        ),
+        909,
+        "and needs a build that understands version 9: an older one walks through the index"
+    );
+
+    // Walks don't need it.
+    let root = storage.put_object(&Object::string("walk")).unwrap();
+    let mut parents = Vec::new();
+    for tag in ["a", "b", "c"] {
+        let c = CommitBuilder::new(
+            root,
+            "agent/schema",
+            Authority::simple("test"),
+            Intent::new(IntentCategory::Refine, tag),
+        )
+        .parents(parents.clone())
+        .build();
+        storage.put_commit(&c).unwrap();
+        parents = vec![c.id];
+    }
+    assert_eq!(
+        storage
+            .list_commits_dag(&parents[0], 10)
+            .unwrap()
+            .commits
+            .len(),
+        3
+    );
+    assert_eq!(storage.list_commits(&parents[0], 10).unwrap().len(), 3);
+
+    drop(storage);
+    admin(&url, &format!("DROP DATABASE {name} WITH (FORCE)"));
 }
 
 #[test]
