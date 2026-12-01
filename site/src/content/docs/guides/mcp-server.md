@@ -206,7 +206,7 @@ Each commit records the trace it was made in, shown as `trace_id` and `span_id` 
 
 The most-used tools are listed below by category. See the full [MCP Tools Reference](/reference/mcp-tools/) for every tool with parameters and example payloads.
 
-Each call acts in the `namespace` it names, else the active session's, else the server's, and joins the active session and epoch. A call naming a namespace other than the active session's is refused (`invalid_context`). Calls act as `mcp-agent`; the taint tools act as the `agent_id` they're given. The write tools can't change `/policies`, which only the policy tools write.
+Each call acts in the `namespace` it names, else the active session's, else the server's, and joins the active session and epoch. A call naming a namespace other than the active session's is refused (`invalid_context`). Calls act as `mcp-agent`; the taint tools act as the `agent_id` they're given, and a taint is in the namespace its tool names, so it applies to writes there only. The write tools can't change `/policies`, which only the policy tools write.
 
 ### State Operations
 

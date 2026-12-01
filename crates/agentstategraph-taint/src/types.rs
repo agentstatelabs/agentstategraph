@@ -57,9 +57,23 @@ pub struct Taint {
     /// `metric` / `threshold` / `direction` for watches, etc.
     #[serde(default)]
     pub metadata: TaintMetadata,
+    /// The namespace the taint is in: it applies to writes there, and a
+    /// scoped handle there lists it (DESIGN.md Plan F t-011). `None` is
+    /// store-wide: it applies in every namespace and every handle lists it.
+    /// A plain repository's taints are store-wide, as is every taint made
+    /// before namespaces were recorded. Left out of the JSON when `None`, so
+    /// a store-wide taint's record is what it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
 }
 
 impl Taint {
+    /// Whether the taint applies to writes in `namespace`: it's store-wide,
+    /// or it's that namespace's.
+    pub fn applies_in(&self, namespace: &str) -> bool {
+        self.namespace.as_deref().is_none_or(|ns| ns == namespace)
+    }
+
     /// `true` when the taint is currently active against `now`:
     /// not resolved and not yet expired.
     pub fn is_active(&self, now: DateTime<Utc>) -> bool {
@@ -345,6 +359,7 @@ mod tests {
             resolved_proof: None,
             propagate: true,
             metadata: TaintMetadata::new(),
+            namespace: None,
         };
         assert!(base.is_active(Utc::now()));
 
@@ -377,6 +392,7 @@ mod tests {
             resolved_proof: None,
             propagate: true,
             metadata: TaintMetadata::new(),
+            namespace: None,
         };
         t.metadata.insert(
             "authorized_agents",
@@ -407,6 +423,7 @@ mod tests {
             resolved_proof: None,
             propagate: true,
             metadata: TaintMetadata::new(),
+            namespace: None,
         }
     }
 
@@ -567,6 +584,7 @@ mod tests {
                 m.insert("authorized_agents", serde_json::json!(["agent/ops"]));
                 m
             },
+            namespace: None,
         };
 
         let json = serde_json::to_string(&t).unwrap();

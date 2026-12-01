@@ -34,11 +34,15 @@ use crate::traits::{
 /// 1: the first stamped schema.
 /// 2: `namespace_commits` and `namespace_commits_built`, the commits each
 /// namespace reaches (Plan F t-005).
+/// 3: `taints.namespace` and `reminders.namespace`, and one active taint per
+/// namespace rather than per store (Plan F t-011). An expand: an older build
+/// ignores the column and makes store-wide taints and reminders, which the
+/// index still keeps one of per `(path, name, kind)`.
 ///
 /// Migrations expand, then contract, as on Postgres: one that only adds
 /// leaves [`SCHEMA_COMPATIBLE_FROM`] alone, and one that removes or changes
 /// what an older build uses raises it to its own version.
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
 
 /// The oldest schema version a build must understand to use a file this build
 /// has set up. A build refuses a file stamped above its own
@@ -232,7 +236,8 @@ impl SqliteStorage {
                 resolved_reason TEXT,
                 resolved_proof  TEXT,
                 propagate       INTEGER NOT NULL DEFAULT 1,
-                metadata        TEXT NOT NULL DEFAULT '{}'
+                metadata        TEXT NOT NULL DEFAULT '{}',
+                namespace       TEXT
             );
 
             CREATE TABLE IF NOT EXISTS reminders (
@@ -250,7 +255,8 @@ impl SqliteStorage {
                 status          TEXT NOT NULL DEFAULT 'pending',
                 snoozed_until   TEXT,
                 executions      TEXT NOT NULL DEFAULT '[]',
-                tags            TEXT NOT NULL DEFAULT '[]'
+                tags            TEXT NOT NULL DEFAULT '[]',
+                namespace       TEXT
             );
 
             CREATE INDEX IF NOT EXISTS idx_commits_timestamp ON commits(timestamp DESC);
@@ -315,8 +321,6 @@ impl SqliteStorage {
             CREATE INDEX IF NOT EXISTS idx_sessions_agent ON sessions(agent_id);
             CREATE INDEX IF NOT EXISTS idx_taints_path    ON taints(path);
             CREATE INDEX IF NOT EXISTS idx_taints_kind    ON taints(kind);
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_taints_unique_active
-                ON taints(path, name, kind) WHERE resolved_at IS NULL;
             CREATE INDEX IF NOT EXISTS idx_reminders_status     ON reminders(status);
             CREATE INDEX IF NOT EXISTS idx_reminders_due_at     ON reminders(due_at);
             CREATE INDEX IF NOT EXISTS idx_reminders_priority   ON reminders(priority);
@@ -598,6 +602,23 @@ impl SqliteStorage {
                 .map_err(|e| StorageError::Backend(format!("add scope_namespace: {}", e)))?;
         }
 
+        // Version 3 (Plan F t-011): the namespace of each taint and reminder,
+        // NULL for a store-wide one, and an active taint unique per
+        // namespace rather than per store.
+        for table in ["taints", "reminders"] {
+            if !table_columns(&conn, table)?
+                .iter()
+                .any(|c| c == "namespace")
+            {
+                conn.execute(
+                    &format!("ALTER TABLE {table} ADD COLUMN namespace TEXT"),
+                    [],
+                )
+                .map_err(|e| StorageError::Backend(format!("add {table} namespace: {e}")))?;
+            }
+        }
+        ensure_taint_unique_index(&conn)?;
+
         // Stamp the schema. A newer build's stamp is kept: neither number
         // goes down.
         conn.execute_batch(
@@ -643,6 +664,51 @@ impl SqliteStorage {
             since: Instant::now(),
         })
     }
+}
+
+/// The names of `table`'s columns.
+fn table_columns(conn: &Connection, table: &str) -> Result<Vec<String>, StorageError> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|e| StorageError::Backend(format!("pragma {table}: {e}")))?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|e| StorageError::Backend(format!("pragma query: {e}")))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| StorageError::Backend(format!("pragma row: {e}")))
+}
+
+/// One active taint per `(namespace, path, name, kind)`, a store-wide taint
+/// counting as the empty namespace, so two namespaces can each have a taint
+/// of the same name on the same path.
+///
+/// Before version 3 the index was per `(path, name, kind)`. It keeps its
+/// name: an older build, which recreates its indexes with `IF NOT EXISTS` on
+/// every open, then finds it there and leaves it alone, and its store-wide
+/// taints are still one per `(path, name, kind)`.
+fn ensure_taint_unique_index(conn: &Connection) -> Result<(), StorageError> {
+    let current: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master
+             WHERE type = 'index' AND name = 'idx_taints_unique_active'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| StorageError::Backend(format!("read taint index: {e}")))?;
+    if current
+        .as_deref()
+        .is_some_and(|sql| sql.contains("namespace"))
+    {
+        return Ok(());
+    }
+    conn.execute_batch(
+        "DROP INDEX IF EXISTS idx_taints_unique_active;
+         CREATE UNIQUE INDEX idx_taints_unique_active
+             ON taints(COALESCE(namespace, ''), path, name, kind)
+             WHERE resolved_at IS NULL;",
+    )
+    .map_err(|e| StorageError::Backend(format!("taint unique index: {e}")))
 }
 
 /// Fail with [`StorageError::SchemaTooNew`] if a newer build stamped this
@@ -3381,6 +3447,7 @@ fn row_to_taint(row: &Row<'_>) -> rusqlite::Result<Taint> {
         resolved_proof: row.get("resolved_proof")?,
         propagate: row.get::<_, i64>("propagate")? != 0,
         metadata,
+        namespace: row.get("namespace")?,
     })
 }
 
@@ -3393,10 +3460,10 @@ impl TaintStore for SqliteStorage {
             "INSERT INTO taints (
                 id, path, name, kind, effect, severity, reason, agent_id,
                 commit_id, created_at, expires_at, resolved_at, resolved_by,
-                resolved_reason, resolved_proof, propagate, metadata
+                resolved_reason, resolved_proof, propagate, metadata, namespace
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
-                ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17
+                ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18
             )",
             params![
                 taint.id,
@@ -3416,6 +3483,7 @@ impl TaintStore for SqliteStorage {
                 taint.resolved_proof,
                 if taint.propagate { 1_i64 } else { 0_i64 },
                 metadata_json,
+                taint.namespace,
             ],
         )
         .map_err(|e| StorageError::Backend(format!("insert taint: {e}")))?;
@@ -3672,6 +3740,7 @@ fn row_to_reminder(row: &Row<'_>) -> rusqlite::Result<Reminder> {
         snoozed_until,
         executions,
         tags,
+        namespace: row.get("namespace")?,
     })
 }
 
@@ -3698,9 +3767,9 @@ impl ReminderStore for SqliteStorage {
             "INSERT INTO reminders (
                 id, title, instructions, commands, refs, priority, due_at,
                 schedule, autonomous, created_by, created_at, status,
-                snoozed_until, executions, tags
+                snoozed_until, executions, tags, namespace
             ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16
             )",
             params![
                 reminder.id,
@@ -3718,6 +3787,7 @@ impl ReminderStore for SqliteStorage {
                 reminder.snoozed_until.map(|t| t.to_rfc3339()),
                 executions_json,
                 tags_json,
+                reminder.namespace,
             ],
         )
         .map_err(|e| ReminderError::Store(format!("insert reminder: {e}")))?;
@@ -3877,7 +3947,8 @@ fn update_reminder_on(conn: &Connection, reminder: &Reminder) -> Result<(), Remi
                     title = ?2, instructions = ?3, commands = ?4, refs = ?5,
                     priority = ?6, due_at = ?7, schedule = ?8, autonomous = ?9,
                     created_by = ?10, created_at = ?11, status = ?12,
-                    snoozed_until = ?13, executions = ?14, tags = ?15
+                    snoozed_until = ?13, executions = ?14, tags = ?15,
+                    namespace = ?16
                  WHERE id = ?1",
             params![
                 reminder.id,
@@ -3895,6 +3966,7 @@ fn update_reminder_on(conn: &Connection, reminder: &Reminder) -> Result<(), Remi
                 reminder.snoozed_until.map(|t| t.to_rfc3339()),
                 executions_json,
                 tags_json,
+                reminder.namespace,
             ],
         )
         .map_err(|e| ReminderError::Store(format!("update reminder: {e}")))?;

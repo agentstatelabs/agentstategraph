@@ -156,6 +156,7 @@ mod tests {
             resolved_proof: None,
             propagate,
             metadata: TaintMetadata::new(),
+            namespace: None,
         }
     }
 

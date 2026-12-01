@@ -15,6 +15,7 @@ use agentstategraph_core::{
 };
 use agentstategraph_storage::{
     CommitStore, CommitTrace, EpochStore, ObjectStore, PostgresStorage, RefStore, StorageError,
+    TaintStore,
 };
 use chrono::Utc;
 
@@ -82,7 +83,8 @@ fn an_older_database_is_upgraded_once_and_then_left_alone() {
     // one from before the version stamp (version 1), epoch seal digests, the
     // version 2 history and search tables, the version 3 GC columns, the
     // version 4 commit traces, the version 5 tenant policies, the version 7
-    // exact columns, and the version 8 namespace commit index.
+    // exact columns, the version 8 namespace commit index, and the version 10
+    // taint and reminder namespaces.
     let old = PostgresStorage::connect_tenant_blocking(&db, "t", 2).unwrap();
     let commit = |tag: &str, parents: &[ObjectId]| -> Commit {
         let root = old.put_object(&Object::string(tag)).unwrap();
@@ -112,6 +114,11 @@ fn an_older_database_is_upgraded_once_and_then_left_alone() {
                     namespace_commits, namespace_commits_built;
          ALTER TABLE objects DROP COLUMN written_at, DROP COLUMN exact;
          ALTER TABLE commits DROP COLUMN exact;
+         DROP INDEX idx_taints_unique_active;
+         ALTER TABLE taints DROP COLUMN namespace;
+         ALTER TABLE reminders DROP COLUMN namespace;
+         CREATE UNIQUE INDEX idx_taints_unique_active
+             ON taints(tenant_id, path, name, kind) WHERE resolved_at IS NULL;
          DO $$ DECLARE t text; BEGIN
              FOR t IN SELECT tablename FROM pg_policies WHERE policyname = 'asg_tenant' LOOP
                  EXECUTE format('DROP POLICY asg_tenant ON %I', t);
@@ -132,7 +139,7 @@ fn an_older_database_is_upgraded_once_and_then_left_alone() {
             &db,
             "SELECT version::BIGINT FROM asg_schema WHERE component = 'postgres'"
         ),
-        9,
+        10,
         "the upgrade stamps the schema version"
     );
     assert_eq!(
@@ -141,7 +148,7 @@ fn an_older_database_is_upgraded_once_and_then_left_alone() {
             "SELECT compatible_from::BIGINT FROM asg_schema WHERE component = 'postgres'"
         ),
         9,
-        "and the oldest version a build must understand: version 9 drops an index older builds walk through"
+        "and the oldest version a build must understand: version 9 drops an index older builds walk through, and version 10 only adds"
     );
     // Rows from before the exact column read as before, and new ones can
     // hold U+0000.
@@ -209,6 +216,49 @@ fn an_older_database_is_upgraded_once_and_then_left_alone() {
         Some(vec![("/a".into(), "found".into())])
     );
 
+    // An active taint is one per namespace now, under the same index name.
+    let taint = |id: &str, ns: Option<&str>| agentstategraph_taint::Taint {
+        id: id.to_string(),
+        path: "/apps".to_string(),
+        name: "stale".to_string(),
+        kind: agentstategraph_taint::TaintKind::Taint,
+        effect: agentstategraph_taint::TaintEffect::Warn,
+        severity: agentstategraph_taint::TaintSeverity::Medium,
+        reason: "upgraded".to_string(),
+        agent_id: "agent/schema".to_string(),
+        commit_id: String::new(),
+        created_at: Utc::now(),
+        expires_at: None,
+        resolved_at: None,
+        resolved_by: None,
+        resolved_reason: None,
+        resolved_proof: None,
+        propagate: true,
+        metadata: agentstategraph_taint::TaintMetadata::new(),
+        namespace: ns.map(str::to_string),
+    };
+    for (id, ns) in [("w", None), ("a", Some("team-a")), ("b", Some("team-b"))] {
+        storage.create_taint(&taint(id, ns)).unwrap();
+    }
+    assert!(storage.create_taint(&taint("a2", Some("team-a"))).is_err());
+    assert_eq!(
+        storage
+            .get_taint("a")
+            .unwrap()
+            .unwrap()
+            .namespace
+            .as_deref(),
+        Some("team-a")
+    );
+    assert_eq!(
+        query_one_i64(
+            &db,
+            "SELECT COUNT(*) FROM pg_indexes WHERE indexname = 'idx_taints_unique_active'
+             AND indexdef LIKE '%namespace%'"
+        ),
+        1
+    );
+
     // Objects from before the upgrade have no write time, so no grace period
     // spares them: no ref reaches these four, and a sweep takes them at once.
     assert_eq!(
@@ -271,7 +321,7 @@ fn a_version_8_database_loses_the_walk_index_and_needs_version_9() {
             "SELECT (version * 100 + compatible_from)::BIGINT FROM asg_schema
              WHERE component = 'postgres'"
         ),
-        909,
+        1009,
         "and needs a build that understands version 9: an older one walks through the index"
     );
 

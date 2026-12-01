@@ -332,6 +332,10 @@ mod tls {
 /// 9: drops `idx_commits_data_id`, the index on `data -> 'id'`, which nothing
 /// reads now that the walks find parents by primary key. A contract: older
 /// builds walk through it (see [`SCHEMA_COMPATIBLE_FROM`]).
+/// 10: `taints.namespace` and `reminders.namespace`, and one active taint per
+/// namespace rather than per tenant (Plan F t-011). An expand: a version 9
+/// build ignores the column and makes store-wide taints and reminders, which
+/// the index still keeps one of per `(path, name, kind)`.
 ///
 /// Several builds can share one database during a rolling deploy, so
 /// migrations expand, then contract. An expand migration only adds (a table,
@@ -340,7 +344,7 @@ mod tls {
 /// migration removes or changes what an older build uses, and ships only once
 /// no build that needs it is still running; it raises
 /// [`SCHEMA_COMPATIBLE_FROM`] to its own version.
-const SCHEMA_VERSION: i32 = 9;
+const SCHEMA_VERSION: i32 = 10;
 
 /// The oldest schema version a build must understand to use a database this
 /// build has set up, stamped as `asg_schema.compatible_from`. A build refuses
@@ -473,8 +477,6 @@ const SCHEMA_DDL: &str = "
                     ON taints(tenant_id, path);
                 CREATE INDEX IF NOT EXISTS idx_taints_tenant_kind
                     ON taints(tenant_id, kind);
-                CREATE UNIQUE INDEX IF NOT EXISTS idx_taints_unique_active
-                    ON taints(tenant_id, path, name, kind) WHERE resolved_at IS NULL;
                 CREATE INDEX IF NOT EXISTS idx_reminders_tenant_status
                     ON reminders(tenant_id, status);
                 CREATE INDEX IF NOT EXISTS idx_reminders_tenant_due
@@ -649,6 +651,30 @@ const SCHEMA_DDL: &str = "
                     namespace TEXT NOT NULL,
                     PRIMARY KEY (tenant_id, namespace)
                 );
+
+                -- The namespace of each taint and reminder, NULL for a
+                -- store-wide one (version 10, Plan F t-011).
+                ALTER TABLE taints ADD COLUMN IF NOT EXISTS namespace TEXT;
+                ALTER TABLE reminders ADD COLUMN IF NOT EXISTS namespace TEXT;
+                -- One active taint per namespace, a store-wide taint counting
+                -- as the empty namespace. It was one per tenant before version
+                -- 10. The index keeps its name, so a build that creates it IF
+                -- NOT EXISTS finds this one and leaves it alone.
+                DO $$
+                BEGIN
+                    IF EXISTS (
+                        SELECT 1 FROM pg_indexes
+                        WHERE schemaname = current_schema()
+                          AND indexname = 'idx_taints_unique_active'
+                          AND indexdef NOT LIKE '%namespace%'
+                    ) THEN
+                        DROP INDEX idx_taints_unique_active;
+                    END IF;
+                END
+                $$;
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_taints_unique_active
+                    ON taints(tenant_id, (COALESCE(namespace, '')), path, name, kind)
+                    WHERE resolved_at IS NULL;
 ";
 
 /// The session setting that names the tenant a connection works for. Every
@@ -1690,7 +1716,7 @@ mod keyed {
             title = $3, instructions = $4, commands = $5, refs = $6,
             priority = $7, due_at = $8, schedule = $9, autonomous = $10,
             created_by = $11, created_at = $12, status = $13,
-            snoozed_until = $14, executions = $15, tags = $16
+            snoozed_until = $14, executions = $15, tags = $16, namespace = $17
          WHERE tenant_id = (SELECT $1::text) AND id = $2";
 
     /// Tenant `$1`'s reminder `$2`.
@@ -4542,6 +4568,7 @@ fn pg_row_to_taint(
         resolved_proof: row.get("resolved_proof"),
         propagate: row.get("propagate"),
         metadata,
+        namespace: row.get("namespace"),
     })
 }
 
@@ -4558,8 +4585,10 @@ impl TaintStore for PostgresStorage {
                     "INSERT INTO taints (
                         tenant_id, id, path, name, kind, effect, severity, reason,
                         agent_id, commit_id, created_at, expires_at, resolved_at,
-                        resolved_by, resolved_reason, resolved_proof, propagate, metadata
-                    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)",
+                        resolved_by, resolved_reason, resolved_proof, propagate, metadata,
+                        namespace
+                    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,
+                              $19)",
                     &[
                         &self.tenant_id,
                         &taint.id,
@@ -4579,6 +4608,7 @@ impl TaintStore for PostgresStorage {
                         &taint.resolved_proof,
                         &taint.propagate,
                         &metadata_json,
+                        &taint.namespace,
                     ],
                 )
                 .await
@@ -4892,6 +4922,7 @@ async fn write_reminder<C: GenericClient>(
                 &snoozed_until,
                 &executions_json,
                 &tags_json,
+                &reminder.namespace,
             ],
         )
         .await
@@ -4964,6 +4995,7 @@ fn pg_row_to_reminder(
         snoozed_until,
         executions,
         tags,
+        namespace: row.get("namespace"),
     })
 }
 
@@ -5003,8 +5035,8 @@ impl agentstategraph_reminders::ReminderStore for PostgresStorage {
                     "INSERT INTO reminders (
                         tenant_id, id, title, instructions, commands, refs,
                         priority, due_at, schedule, autonomous, created_by,
-                        created_at, status, snoozed_until, executions, tags
-                    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)",
+                        created_at, status, snoozed_until, executions, tags, namespace
+                    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)",
                     &[
                         &self.tenant_id,
                         &reminder.id,
@@ -5022,6 +5054,7 @@ impl agentstategraph_reminders::ReminderStore for PostgresStorage {
                         &snoozed_until,
                         &executions_json,
                         &tags_json,
+                        &reminder.namespace,
                     ],
                 )
                 .await
@@ -5757,7 +5790,7 @@ mod tests {
                     "id",
                     [
                         t, reminder, null, null, null, null, null, null, null, null, null, null,
-                        null, null, null, null
+                        null, null, null, null, null
                     ]
                 ),
                 case!(GET_REMINDER, "reminders", "id", [t, reminder]),

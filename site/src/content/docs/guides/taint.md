@@ -29,6 +29,12 @@ Quarantines block any agent not in `authorized_agents` (`NotAuthorized`). When m
 
 Taints can `propagate` to descendant paths, so quarantining `/cluster/credentials` can cover everything beneath it. Watches with a numeric threshold and direction auto-escalate to a `Warn` taint the moment a write crosses the line — turning passive monitoring into active enforcement without a human in the loop. Taint-lifecycle commits themselves bypass the hook, so you can always lift a mark.
 
+## Namespaces
+
+A taint made through a scoped handle (`Repository::scoped`), or through an MCP tool, is in that handle's [namespace](/guides/namespaces/): it applies to writes there, and only that namespace's handles list it or lift it. Two namespaces can each have a taint of the same name on the same path. The MCP taint tools take an optional `namespace`, as the other tools do.
+
+A taint with no namespace is store-wide: it applies to writes in every namespace, and every handle lists it. Plain `Repository` calls make store-wide taints, and every taint from before namespaces were recorded is one. Lifting a store-wide taint through a handle needs the authorizer to allow `Admin`.
+
 ## Composing with policy
 
 Taint and [policy](/guides/policy/) are independent layers that combine in a single call: `agentstategraph_policy_evaluate_change_with_taints` returns `{ decision, taint_status, can_proceed }`, where `can_proceed` is true only when the policy decision is not `deny` **and** every affected path is writable under its taints. This is the call to make before committing a sensitive change.

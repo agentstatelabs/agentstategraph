@@ -7,6 +7,16 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Added
+- **Taints and reminders have a namespace** (DESIGN.md Plan F t-011). `Taint` and `Reminder` gain `namespace: Option<String>`, left out of their JSON when `None`. A struct literal needs `namespace: None`.
+  - **A handle's are its namespace's.** A taint, quarantine, watch or reminder made through a `ScopedRepo` records its namespace. A taint applies to writes in its namespace. A handle lists and reads its namespace's taints and reminders, and another namespace's read as missing: it can't resolve, change or delete them.
+  - **No namespace means store-wide.** That's every taint and reminder from before, and every one a plain repository makes. A store-wide taint applies in every namespace, and every handle lists store-wide records. A handle resolves a store-wide taint, or changes or deletes a store-wide reminder, only as `Action::Admin`.
+  - **Plain calls are unchanged,** but for one thing: a plain write is checked against its own namespace's taints and the store-wide ones, so another namespace's taint doesn't block it. Plain calls still list every namespace's records.
+  - **One active taint of a name per namespace.** Two namespaces can each have an active `stale` on `/apps`, beside a store-wide one. A handle resolves its namespace's first, and a plain call the store-wide one first.
+  - **`ScopedReminders`** saves a reminder in the handle's namespace and refuses one naming another. An update keeps a reminder's namespace.
+  - **The MCP taint tools** (`agentstategraph_taint`, `_untaint`, `_quarantine`, `_unquarantine`, `_watch`, `_unwatch`, `_list_taints`, `_check_taint`, `_policy_evaluate_change_with_taints`) take an optional `namespace`.
+  - **Schema.** SQLite moves to schema 3 and Postgres to schema 10. Each adds `namespace` columns to the taints and reminders tables, and makes the active-taint index per namespace under the same name. Both are expand migrations: a build of 1.8.0 keeps working on the result, and makes store-wide records. Until a newer build reconciles the control ref again, an older build's reconcile rebuilds namespaced taints as store-wide.
+
 ## [v1.8.0] — 2026-12-01
 
 One repository can now serve many callers (DESIGN.md Plan F). `ScopedRepo` is one caller's handle: it acts in the caller's namespace and records the caller on every commit. `GuardedRepository` sends every handle's call through an authorizer and an audit sink, and `PolicyAuthorizer` decides from the policy store, with Cedar evaluated in-process. The MCP and HTTP servers act through a handle per call. Postgres history walks and lookups by key no longer depend on the table's statistics. Postgres schema version 9 is a contract migration: builds up to 1.7.0 refuse a database this release has upgraded.

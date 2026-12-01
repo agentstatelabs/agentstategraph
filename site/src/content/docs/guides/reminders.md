@@ -23,6 +23,8 @@ Status lifecycle: `Pending` → `Due` → `InProgress` → `Completed`, with `Sn
 
 Reminders persist through the `ReminderStore` trait, and `Repository` implements it directly — so reminders ride on whatever backend the repository already uses. SQLite and Postgres provide durable `reminders` tables; in-memory and IndexedDB implement the trait as well. No separate service to run.
 
+A reminder made through a scoped handle's `reminders()` is in that handle's [namespace](/guides/namespaces/): only that namespace's handles list, change or delete it. A reminder with no namespace, as plain calls and the MCP tools make, is store-wide: every handle lists it, and changing it through a handle needs the authorizer to allow `Admin`.
+
 ## MCP tools
 
 | Tool | Purpose |

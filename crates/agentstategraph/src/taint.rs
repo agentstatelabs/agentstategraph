@@ -11,7 +11,7 @@
 //! `commit_speculation` so writes to tainted / quarantined paths
 //! see the decision from [`evaluate_access`].
 
-use agentstategraph_core::IntentCategory;
+use agentstategraph_core::{IntentCategory, Namespace};
 use agentstategraph_taint::{
     QuarantineParams, Taint, TaintCheck, TaintEffect, TaintError, TaintKind, TaintMetadata,
     TaintParams, UnquarantineParams, UntaintParams, UnwatchParams, WatchParams, evaluate_access,
@@ -72,6 +72,7 @@ impl Repository {
             resolved_proof: None,
             propagate: params.propagate,
             metadata: params.metadata,
+            namespace: self.record_namespace(),
         };
         let description = format!("taint {name} on {path}: {reason}");
         self.taint_through(&id, caller, IntentCategory::Taint, &description, || {
@@ -165,6 +166,7 @@ impl Repository {
             resolved_proof: None,
             propagate: params.propagate,
             metadata,
+            namespace: self.record_namespace(),
         };
         let description = format!("quarantine {name} on {path}: {reason}");
         self.taint_through(
@@ -277,6 +279,7 @@ impl Repository {
             resolved_proof: None,
             propagate: params.propagate,
             metadata,
+            namespace: self.record_namespace(),
         };
         let description = format!("watch {name} on {path}: {reason}");
         self.taint_through(&id, caller, IntentCategory::Watch, &description, || {
@@ -336,32 +339,87 @@ impl Repository {
     // Query helpers
     // -----------------------------------------------------------------------
 
-    /// Fetch a taint / quarantine / watch record by its storage id.
+    /// Fetch a taint / quarantine / watch record by its storage id. A plain
+    /// repository finds any namespace's; a scoped handle's view finds its
+    /// namespace's and the store-wide ones (DESIGN.md Plan F t-011).
     pub fn get_taint(&self, id: &str) -> Result<Option<Taint>, RepoError> {
-        Ok(self.taint_storage().get_taint(id)?)
+        let taint = self.taint_storage().get_taint(id)?;
+        Ok(match self.view_namespace() {
+            Some(ns) => taint.filter(|t| t.applies_in(ns.as_str())),
+            None => taint,
+        })
     }
 
-    /// List taints / quarantines / watches, optionally filtered.
+    /// List taints / quarantines / watches, optionally filtered. A plain
+    /// repository lists every namespace's; a scoped handle's view lists its
+    /// namespace's and the store-wide ones.
     pub fn list_taints(
         &self,
         path_prefix: Option<&str>,
         kind: Option<TaintKind>,
         include_resolved: bool,
     ) -> Result<Vec<Taint>, RepoError> {
+        let mut taints = self
+            .taint_storage()
+            .list_taints(path_prefix, kind, include_resolved)?;
+        if let Some(ns) = self.view_namespace() {
+            taints.retain(|t| t.applies_in(ns.as_str()));
+        }
+        Ok(taints)
+    }
+
+    /// The taints on `path` that apply to a write in this repository's
+    /// namespace: that namespace's and the store-wide ones.
+    fn taints_applying(&self, path: &str) -> Result<Vec<Taint>, RepoError> {
+        let ns = self.active_namespace()?;
+        let mut taints = self.taint_storage().check_taint(path)?;
+        taints.retain(|t| t.applies_in(ns.as_str()));
+        Ok(taints)
+    }
+
+    /// The namespace a taint or reminder made here records (DESIGN.md Plan F
+    /// t-011): a scoped handle's view records its namespace, and a plain
+    /// repository makes store-wide ones.
+    pub(crate) fn record_namespace(&self) -> Option<String> {
+        self.view_namespace().map(|ns| ns.as_str().to_string())
+    }
+
+    /// A scoped handle's view's namespace, or `None` for a plain repository.
+    fn view_namespace(&self) -> Option<&Namespace> {
+        self.call_context().map(|_| self.namespace())
+    }
+
+    /// The active `kind` taint named `taint_name` on `path` that resolving
+    /// it here would resolve: one that applies in this namespace, the one
+    /// made here first (the view's namespace's for a scoped handle, the
+    /// store-wide one for a plain repository).
+    pub(crate) fn taint_to_resolve(
+        &self,
+        path: &str,
+        taint_name: &str,
+        kind: TaintKind,
+    ) -> Result<Option<Taint>, RepoError> {
+        let ns = self.active_namespace()?;
+        let here = self.record_namespace();
         Ok(self
             .taint_storage()
-            .list_taints(path_prefix, kind, include_resolved)?)
+            .list_taints(Some(path), Some(kind), false)?
+            .into_iter()
+            .filter(|t| t.path == path && t.name == taint_name && t.applies_in(ns.as_str()))
+            .min_by_key(|t| t.namespace != here))
     }
 
     /// Aggregated check used by the pre-commit hook + policy
-    /// integration. Safe to call without intent to write.
+    /// integration. Safe to call without intent to write. It counts the
+    /// taints that apply in this repository's namespace: that namespace's
+    /// and the store-wide ones (DESIGN.md Plan F t-011).
     pub fn check_taint(
         &self,
         path: &str,
         agent_id: &str,
         confidence: f64,
     ) -> Result<TaintCheck, RepoError> {
-        let candidates = self.taint_storage().check_taint(path)?;
+        let candidates = self.taints_applying(path)?;
         Ok(evaluate_access(
             path,
             agent_id,
@@ -479,7 +537,7 @@ impl Repository {
         path: &str,
         new_value: &serde_json::Value,
     ) -> Result<Vec<String>, RepoError> {
-        let candidates = self.taint_storage().check_taint(path)?;
+        let candidates = self.taints_applying(path)?;
         let mut created = Vec::new();
         for w in candidates.iter().filter(|t| t.kind == TaintKind::Watch) {
             let metric = w.metadata.get("metric").and_then(|v| v.as_str());
@@ -504,11 +562,11 @@ impl Repository {
             }
             let auto_name = format!("watch-threshold-exceeded-{}", w.name);
             // Idempotence: skip if an unresolved auto-taint with
-            // this name already exists on this path.
-            let existing =
-                self.taint_storage()
-                    .list_taints(Some(&w.path), Some(TaintKind::Taint), false)?;
-            if existing.iter().any(|t| t.name == auto_name) {
+            // this name already applies on this path.
+            if self
+                .taint_to_resolve(&w.path, &auto_name, TaintKind::Taint)?
+                .is_some()
+            {
                 continue;
             }
             let reason = format!(
@@ -558,12 +616,8 @@ impl Repository {
             TaintKind::Quarantine => IntentCategory::Unquarantine,
             TaintKind::Watch => IntentCategory::Unwatch,
         };
-        let candidates = self
-            .taint_storage()
-            .list_taints(Some(path), Some(kind), false)?;
-        let target = candidates
-            .into_iter()
-            .find(|t| t.path == path && t.name == taint_name)
+        let target = self
+            .taint_to_resolve(path, taint_name, kind)?
             .ok_or_else(|| {
                 RepoError::from(TaintError::NotFound(format!(
                     "{kind:?}:{path}:{taint_name}"
