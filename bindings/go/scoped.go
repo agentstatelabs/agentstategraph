@@ -41,8 +41,9 @@ func (e *ScopedError) Error() string {
 
 // Scoped is one caller's handle on a repository: it works in the context's
 // namespace and stamps the context's agent, principal, delegation and
-// device on every commit. It allows every operation, as a plain repository's
-// handles do. Release it with Close.
+// device on every commit. One from AgentStateGraph.Scoped allows every
+// operation, as a plain repository's handles do; one from Guarded.Scoped is
+// checked. Release it with Close.
 type Scoped struct {
 	handle C.SgScoped
 }
@@ -60,12 +61,7 @@ func (asg *AgentStateGraph) Scoped(ctx CallContext) (*Scoped, error) {
 	var cErr *C.char
 	handle := C.agentstategraph_scoped(asg.repo, cCtx, &cErr)
 	if handle == nil {
-		message := "scoped handle refused"
-		if cErr != nil {
-			message = C.GoString(cErr)
-			C.agentstategraph_free_string(cErr)
-		}
-		return nil, errors.New(message)
+		return nil, errors.New(takeError(cErr, "scoped handle refused"))
 	}
 	return &Scoped{handle: handle}, nil
 }
@@ -101,18 +97,23 @@ func (s *Scoped) Call(operation string, request any) (json.RawMessage, error) {
 		return nil, errors.New("scoped call returned nothing")
 	}
 	defer C.agentstategraph_free_string(out)
-	var reply struct {
-		Ok    *json.RawMessage `json:"ok"`
-		Error string           `json:"error"`
-		Code  string           `json:"code"`
-	}
-	if err := json.Unmarshal([]byte(C.GoString(out)), &reply); err != nil {
+	return scopedReply(C.GoString(out))
+}
+
+// scopedReply reads `{"ok": ...}` or `{"error": ..., "code": ...}`. An
+// `"ok": null` (a commit or session not found) is a result, not a failure.
+func scopedReply(text string) (json.RawMessage, error) {
+	var reply map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(text), &reply); err != nil {
 		return nil, err
 	}
-	if reply.Ok == nil {
-		return nil, &ScopedError{Code: reply.Code, Message: reply.Error}
+	if ok, found := reply["ok"]; found {
+		return ok, nil
 	}
-	return *reply.Ok, nil
+	failure := &ScopedError{}
+	_ = json.Unmarshal(reply["code"], &failure.Code)
+	_ = json.Unmarshal(reply["error"], &failure.Message)
+	return nil, failure
 }
 
 // Get reads the JSON value at path on ref (default "main").

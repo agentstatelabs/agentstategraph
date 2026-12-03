@@ -100,9 +100,12 @@ fn scoped_err(e: agentstategraph::RepoError) -> napi::Error {
 }
 
 /// One caller's handle on a repository (DESIGN.md Plan F t-012), from
-/// `AgentStateGraph.scoped(context)`. It works in the context's namespace and
-/// stamps the context's agent, principal, delegation and device on every
-/// commit. It allows every operation, as a plain repository's handles do.
+/// `AgentStateGraph.scoped(context)` or `GuardedRepository.scoped(context)`.
+/// It works in the context's namespace and stamps the context's agent,
+/// principal, delegation and device on every commit. One from
+/// `AgentStateGraph.scoped` allows every operation, as a plain repository's
+/// handles do; one from a `GuardedRepository` is checked, and a refused call
+/// throws an Error starting `denied: `.
 ///
 /// `call(operation, request)` runs any operation of the shared set
 /// (`ScopedRepository.operations()`); `get`, `set` and `delete` are typed
@@ -193,6 +196,43 @@ impl ScopedRepository {
     }
 }
 
+/// A guarded repository (DESIGN.md Plan F, "checked handles in the
+/// bindings"), from `AgentStateGraph.guarded(options)`: its `scoped`
+/// handles go through an authorizer, and, with `audit: true`, every
+/// decision and outcome is recorded for `auditDrain`.
+#[napi]
+pub struct GuardedRepository {
+    inner: agentstategraph_policy::Guarded,
+}
+
+#[napi]
+impl GuardedRepository {
+    /// A checked handle for the caller `context` describes, as
+    /// `AgentStateGraph.scoped` takes it. Throws when the context doesn't
+    /// hold.
+    #[napi]
+    pub fn scoped(&self, context: serde_json::Value) -> napi::Result<ScopedRepository> {
+        let handle = self.inner.scoped_json(&context).map_err(err)?;
+        Ok(ScopedRepository { handle })
+    }
+
+    /// Take the audit events recorded since the last drain: `{ events,
+    /// dropped }`, each event with `at`, `operation`, `action`, `target`,
+    /// `context`, `decision` and `outcome`, and `dropped` the number that had
+    /// no room. Throws (`invalid_operation: ...`) when opened without
+    /// `audit: true`.
+    #[napi]
+    pub fn audit_drain(&self) -> napi::Result<serde_json::Value> {
+        self.inner.audit_drain().map_err(scoped_err)
+    }
+
+    /// The authorizer its options named: `own_namespace` or `policy`.
+    #[napi(getter)]
+    pub fn authorizer(&self) -> String {
+        self.inner.authorizer().to_string()
+    }
+}
+
 /// AgentStateGraph — AI-native versioned state store.
 #[napi]
 pub struct AgentStateGraph {
@@ -228,6 +268,30 @@ impl AgentStateGraph {
         let context = agentstategraph::ops::context_from_json(&context).map_err(err)?;
         let handle = self.repo.scoped(context).map_err(err)?;
         Ok(ScopedRepository { handle })
+    }
+
+    /// A guarded repository over this one's storage, whose handles are
+    /// checked. `options`:
+    ///
+    /// - `authorizer` (required): `own_namespace`, which allows everything
+    ///   but reading another namespace's commits by id or prefix, or
+    ///   `policy`, which judges every call by the store's ratified policies
+    ///   (Cedar included) and refuses one no policy decides;
+    /// - for `policy`: `policy_ref` (default `main`), `policy_prefix`
+    ///   (`/policies` or a path inside it), `tenant`, `allow_unmatched`;
+    /// - `audit` (default false), with `audit_capacity` (default 10000) and
+    ///   `audit_mode` (`required` or `best_effort`).
+    ///
+    /// Throws on an unknown or ill-matched option.
+    #[napi]
+    pub fn guarded(&self, options: serde_json::Value) -> napi::Result<GuardedRepository> {
+        let inner = agentstategraph_policy::Guarded::from_json(
+            &self.repo,
+            &options,
+            Some(agentstategraph_policy_cedar::registry()),
+        )
+        .map_err(err)?;
+        Ok(GuardedRepository { inner })
     }
 
     // -- State operations --

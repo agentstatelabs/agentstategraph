@@ -21,7 +21,8 @@
 //! - Not an enforcement layer (soft model — see POLICY_V1.md §11), except
 //!   for scoped calls: [`PolicyAuthorizer`] makes the store's policies
 //!   decide every call a guarded repository's handles make (DESIGN.md Plan
-//!   F t-004)
+//!   F t-004), and [`Guarded`] opens such a repository from JSON options
+//!   for the C ABI and the language bindings
 //! - Not a Rego/Cedar clone (the selector is a minimal DSL; external
 //!   policy engines are a future escape hatch)
 //! - Not an MCP tool or CLI — those belong to consumers
@@ -45,6 +46,7 @@ pub mod authorizer;
 pub mod error;
 pub mod evaluator;
 pub mod external;
+pub mod guarded;
 pub mod paths;
 pub mod selector;
 pub mod store;
@@ -54,6 +56,7 @@ pub mod verifier;
 pub use authorizer::PolicyAuthorizer;
 pub use error::PolicyError;
 pub use external::{ExternalError, ExternalEvaluator, ExternalEvaluatorRegistry};
+pub use guarded::{DEFAULT_AUDIT_CAPACITY, Guarded};
 pub use selector::{Selector, Situation};
 pub use store::PolicyStore;
 pub use types::{

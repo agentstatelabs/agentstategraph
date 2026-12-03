@@ -25,8 +25,7 @@ use chrono::{DateTime, Utc};
 use rand::{RngCore, TryRngCore};
 
 use agentstategraph::{
-    Action, Authorizer, CallContext, Decision, GuardedRepository, RepoError, Repository,
-    ScopedRepo, Target,
+    CallContext, GuardedRepository, OwnNamespaceOnly, RepoError, Repository, ScopedRepo,
 };
 
 /// Optional capability/meta fields for [`TenantManager::create_key_with`].
@@ -257,24 +256,6 @@ impl Caller {
             .or(self.principal.as_deref())
             .unwrap_or("http");
         self.handle_as(agent)
-    }
-}
-
-/// What a key bound to a namespace may do through a handle: everything a
-/// handle does, except read another namespace's commits by id or prefix
-/// ([`Action::ReadAcross`]). Its handles already work only in its
-/// namespace; the server's other limits on such keys stay in the handlers.
-struct OwnNamespaceOnly;
-
-impl Authorizer for OwnNamespaceOnly {
-    fn check(&self, _: &CallContext, action: Action, target: &Target) -> Decision {
-        match action {
-            Action::ReadAcross => Decision::Deny(format!(
-                "this key is bound to the namespace '{}'",
-                target.namespace.as_str()
-            )),
-            _ => Decision::Allow,
-        }
     }
 }
 

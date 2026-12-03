@@ -71,6 +71,10 @@ symbols = (
     "agentstategraph_scoped_call",
     "agentstategraph_scoped_operations",
     "agentstategraph_scoped_free",
+    "agentstategraph_guarded",
+    "agentstategraph_guarded_scoped",
+    "agentstategraph_guarded_audit_drain",
+    "agentstategraph_guarded_free",
 )
 for relative in (
     "bindings/go/agentstategraph.h",

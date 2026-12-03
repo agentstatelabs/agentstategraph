@@ -7,6 +7,19 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Added
+- **Checked handles in the C ABI and every binding** (DESIGN.md Plan F, "checked handles in the bindings"). Since 1.9.0 a binding's handles were plain, so a handle bound to one namespace could read another namespace's commit by id. A host now opens a guarded repository and makes checked handles from it.
+  - **Two authorizers.** `own_namespace` refuses only reading across: another namespace's commit by id or prefix reads as not found, as through the HTTP server. `policy` judges every call by the store's ratified policies, with Cedar evaluated in process, and refuses a call no policy decides unless `allow_unmatched` is set. `policy_ref`, `policy_prefix` (`/policies` or a path inside it, where handles can't write) and `tenant` choose the policies.
+  - **Audit, drained by the host.** With `audit`, every decision and outcome is held in memory until the host drains it as `{"events": [...], "dropped": n}`. When `audit_capacity` events (default 10,000) are waiting, an allowed operation fails with `audit_failed`, or under `audit_mode: "best_effort"` runs and is counted as dropped. Refusals and outcomes get twice the room.
+  - **Strict options.** An unknown option, or one that doesn't go with the authorizer, is refused, so a typo can't weaken the checks.
+  - **C ABI:** `agentstategraph_guarded(repo, options_json, error_out)`, `agentstategraph_guarded_scoped(guarded, context_json, error_out)` (an ordinary scoped handle), `agentstategraph_guarded_audit_drain` and `agentstategraph_guarded_free`, in both shipped headers.
+  - **Bindings:** `guarded(options)` gives a guarded repository with `scoped(context)` and an audit drain, in Python (`GuardedRepository.audit_drain()`), TypeScript (`GuardedRepository.auditDrain()`), Go (`Guarded`, `GuardOptions`, typed `AuditDrain`), Swift (`GuardedRepository`, `GuardOptions`, typed `AuditDrain`), .NET (`GuardedRepository`, `GuardOptions`, typed `AuditDrain`) and WASM (`WasmGuardedRepository.audit_drain()`).
+  - **Rust:** `agentstategraph_policy::Guarded` opens one from the same JSON options; `agentstategraph_policy_cedar::registry()` gives a registry with Cedar in it. `OwnNamespaceOnly` moved from the MCP server to the core, and `MemoryAuditSink::bounded(capacity)`, `drain`, `drain_counting` and `dropped` are new. `ops::audit_event_json` and `ops::audit_drain_json` give the events' JSON.
+  - `bindings/capabilities.json` gains `checked_handles`, full in every binding, and the release check requires the four new symbols in both headers.
+
+### Fixed
+- **Go: a scoped call answering `null` was taken for a failure.** `Scoped.Call("commit.get", ...)` for a commit the handle can't see, and any other operation whose result is `null`, returned an error with no code. It now returns `null`.
+
 ## [v1.9.0] — 2026-12-01
 
 Plan F is complete. Every language binding and the C ABI can now make a scoped handle for one caller, through one shared JSON operation set. Taints and reminders belong to a namespace: a handle lists, changes and is blocked by only its namespace's, and records without one stay store-wide. Merge bases and the seal check on a rewind of `main` read only the commits that changed, not the whole history, using stored commit generations and a sealed-commit index. On Postgres at 100,000 commits, a merge base now takes milliseconds instead of 15 s. `AsyncRepository` runs calls on tokio's blocking pool, behind the new `async` feature. SQLite schema 4 and Postgres schema 11 are expand migrations: a 1.8.0 build keeps working on a database this release has upgraded.

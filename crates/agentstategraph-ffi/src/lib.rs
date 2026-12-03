@@ -51,6 +51,12 @@ pub struct SgScoped {
     inner: agentstategraph::ScopedRepo,
 }
 
+/// Opaque handle to a guarded repository: where checked scoped handles
+/// come from. Made by [`agentstategraph_guarded`].
+pub struct SgGuarded {
+    inner: agentstategraph_policy::Guarded,
+}
+
 /// Opaque handle to a TaskStore.
 pub struct SgTaskStore {
     inner: TaskStore,
@@ -525,7 +531,8 @@ pub extern "C" fn agentstategraph_repository_call(
 ///
 /// The handle works in the context's namespace and stamps its agent,
 /// principal, delegation and device on every commit. It allows every
-/// operation, as a plain repository's handles do. Returns NULL when the
+/// operation, as a plain repository's handles do; for a checked handle, see
+/// [`agentstategraph_guarded`]. Returns NULL when the
 /// context doesn't hold (a broken or expired delegation chain, a namespace
 /// other than its session's, malformed JSON); then, if `error_out` isn't
 /// NULL, `*error_out` is set to a message for
@@ -594,6 +601,117 @@ pub extern "C" fn agentstategraph_scoped_call(
         &operation,
         &request,
     )))
+}
+
+/// A guarded repository over `repo`'s storage, whose handles are checked
+/// (DESIGN.md Plan F, "checked handles in the bindings"). `options_json` is
+/// a JSON object:
+///
+/// - `authorizer` (required): `own_namespace`, which allows everything but
+///   reading another namespace's commits by id or prefix, or `policy`,
+///   which judges every call by the store's ratified policies, Cedar
+///   included, and refuses one no policy decides;
+/// - for `policy`: `policy_ref` (default `main`), `policy_prefix`
+///   (`/policies`, the default, or a path inside it), `tenant`, and
+///   `allow_unmatched` (default false);
+/// - `audit` (default false): record every decision and outcome, for
+///   [`agentstategraph_guarded_audit_drain`]; with `audit_capacity`
+///   (default 10000) and `audit_mode` (`required`, the default, or
+///   `best_effort`).
+///
+/// An unknown option is refused. Returns NULL when the options are refused;
+/// then, if `error_out` isn't NULL, `*error_out` is set to a message for
+/// [`agentstategraph_free_string`]. Release it with
+/// [`agentstategraph_guarded_free`]. It doesn't keep `repo` alive.
+#[no_mangle]
+pub extern "C" fn agentstategraph_guarded(
+    repo: *const SgRepo,
+    options_json: *const c_char,
+    error_out: *mut *mut c_char,
+) -> *mut SgGuarded {
+    let fail = |message: &str| {
+        if !error_out.is_null() {
+            unsafe { *error_out = to_c_string(message) };
+        }
+        ptr::null_mut()
+    };
+    let Some(repo) = (unsafe { repo.as_ref() }) else {
+        return fail("repo is NULL");
+    };
+    let options: serde_json::Value = match serde_json::from_str(&unsafe { c_to_str(options_json) })
+    {
+        Ok(value) => value,
+        Err(e) => return fail(&format!("invalid options_json: {e}")),
+    };
+    match agentstategraph_policy::Guarded::from_json(
+        &repo.inner,
+        &options,
+        Some(agentstategraph_policy_cedar::registry()),
+    ) {
+        Ok(inner) => Box::into_raw(Box::new(SgGuarded { inner })),
+        Err(e) => fail(&e.to_string()),
+    }
+}
+
+/// A checked handle for one caller, from `context_json` as
+/// [`agentstategraph_scoped`] takes it: every operation goes through the
+/// guarded repository's authorizer, and is recorded when it records audit.
+/// A refused call answers `{"error": ..., "code": "denied"}`. Returns NULL
+/// when the context doesn't hold, with `*error_out` as for
+/// [`agentstategraph_scoped`]. Run it with [`agentstategraph_scoped_call`]
+/// and release it with [`agentstategraph_scoped_free`]. It keeps working
+/// after the guarded repository is freed, but its audit events can then no
+/// longer be drained.
+#[no_mangle]
+pub extern "C" fn agentstategraph_guarded_scoped(
+    guarded: *const SgGuarded,
+    context_json: *const c_char,
+    error_out: *mut *mut c_char,
+) -> *mut SgScoped {
+    let fail = |message: &str| {
+        if !error_out.is_null() {
+            unsafe { *error_out = to_c_string(message) };
+        }
+        ptr::null_mut()
+    };
+    let Some(guarded) = (unsafe { guarded.as_ref() }) else {
+        return fail("guarded is NULL");
+    };
+    let context: serde_json::Value = match serde_json::from_str(&unsafe { c_to_str(context_json) })
+    {
+        Ok(value) => value,
+        Err(e) => return fail(&format!("invalid context_json: {e}")),
+    };
+    match guarded.inner.scoped_json(&context) {
+        Ok(inner) => Box::into_raw(Box::new(SgScoped { inner })),
+        Err(e) => fail(&e.to_string()),
+    }
+}
+
+/// Take the audit events a guarded repository's handles recorded since the
+/// last drain: `{"ok": {"events": [...], "dropped": n}}`, or `{"error":
+/// ..., "code": ...}` when it was opened without `"audit": true`, as a
+/// string for [`agentstategraph_free_string`]. Each event has `at`,
+/// `operation`, `action`, `target`, `context`, `decision` and `outcome`.
+/// `dropped` counts the events the buffer had no room for.
+#[no_mangle]
+pub extern "C" fn agentstategraph_guarded_audit_drain(guarded: *const SgGuarded) -> *mut c_char {
+    let Some(guarded) = (unsafe { guarded.as_ref() }) else {
+        return json_ok(
+            &serde_json::json!({ "error": "guarded is NULL", "code": "invalid_operation" }),
+        );
+    };
+    json_ok(&agentstategraph::ops::reply(guarded.inner.audit_drain()))
+}
+
+/// Free a guarded repository.
+#[no_mangle]
+pub extern "C" fn agentstategraph_guarded_free(guarded: *mut SgGuarded) {
+    if !guarded.is_null() {
+        unsafe {
+            drop(Box::from_raw(guarded));
+        }
+    }
 }
 
 /// The operations [`agentstategraph_scoped_call`] takes, as a JSON list.

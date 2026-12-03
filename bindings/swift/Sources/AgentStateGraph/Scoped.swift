@@ -44,8 +44,9 @@ public struct ScopedCallError: Error, CustomStringConvertible, Equatable {
 
 /// One caller's handle on a repository (DESIGN.md Plan F t-012). It works in
 /// the context's namespace and stamps the context's agent, principal,
-/// delegation and device on every commit. It allows every operation, as a
-/// plain repository's handles do.
+/// delegation and device on every commit. One from `AgentStateGraph.scoped`
+/// allows every operation, as a plain repository's handles do; one from
+/// `GuardedRepository.scoped` is checked.
 ///
 /// `call` runs any operation of the shared set (`ScopedRepository.operations()`);
 /// `get`, `set` and `delete` are typed shortcuts. Call `close()` when done,
@@ -87,15 +88,7 @@ public final class ScopedRepository {
             throw AgentStateGraphError.operationFailed(operation)
         }
         defer { agentstategraph_free_string(out) }
-        let reply: JSONValue = try decodeJSON(String(cString: out))
-        guard case .object(let fields) = reply else {
-            throw AgentStateGraphError.decode("reply isn't an object")
-        }
-        if let ok = fields["ok"] { return ok }
-        var code = "", message = ""
-        if case .string(let c)? = fields["code"] { code = c }
-        if case .string(let m)? = fields["error"] { message = m }
-        throw ScopedCallError(code: code, message: message)
+        return try scopedResult(String(cString: out))
     }
 
     /// The JSON value at `path` on `ref`.
@@ -146,12 +139,7 @@ extension AgentStateGraph {
         let cContext = sgDup(try encodeJSON(context)); defer { free(cContext) }
         var error: UnsafeMutablePointer<CChar>?
         guard let h = agentstategraph_scoped(try rawHandle(), cContext, &error) else {
-            var message = "scoped handle refused"
-            if let error = error {
-                message = String(cString: error)
-                agentstategraph_free_string(error)
-            }
-            throw AgentStateGraphError.native(message)
+            throw AgentStateGraphError.native(takeError(error, "scoped handle refused"))
         }
         return ScopedRepository(handle: h)
     }

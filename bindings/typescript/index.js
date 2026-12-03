@@ -34,6 +34,6 @@ try {
   )
 }
 
-const { AgentStateGraph, ScopedRepository, TaskStore, PolicyStore, exitCodes } = native
+const { AgentStateGraph, ScopedRepository, GuardedRepository, TaskStore, PolicyStore, exitCodes } = native
 
-module.exports = { AgentStateGraph, ScopedRepository, TaskStore, PolicyStore, exitCodes }
+module.exports = { AgentStateGraph, ScopedRepository, GuardedRepository, TaskStore, PolicyStore, exitCodes }

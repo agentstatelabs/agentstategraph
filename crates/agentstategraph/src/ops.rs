@@ -17,6 +17,13 @@
 //! A `category` of `migrate` becomes `Custom("Migrate-requested")`: a
 //! binding has no capability check, so `/_meta` writes stay refused, as
 //! they are through the C ABI.
+//!
+//! A handle from a repository's `scoped` allows every operation. A binding
+//! host that wants its handles checked opens a guarded repository from JSON
+//! options (`agentstategraph_policy::Guarded`; DESIGN.md Plan F, "checked
+//! handles in the bindings"). Its handles go through an authorizer and,
+//! when asked, record audit events, which [`audit_drain_json`] hands back as
+//! [`audit_event_json`] shows them.
 
 use std::collections::BTreeMap;
 
@@ -32,6 +39,7 @@ use chrono::{DateTime, Utc};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
+use crate::authz::{AuditEvent, AuditOutcome, Decision, MemoryAuditSink};
 use crate::context::CallContext;
 use crate::repo::{CommitOptions, RepoError, RetentionPolicy};
 use crate::scoped::ScopedRepo;
@@ -494,18 +502,89 @@ pub fn call(handle: &ScopedRepo, operation: &str, request: &Value) -> Result<Val
 
 /// What a handle is: its context, and where it acts.
 fn context_json(handle: &ScopedRepo) -> Value {
-    let context = handle.context();
+    let mut body = call_context_json(handle.context());
+    body["namespace"] = json!(handle.namespace().as_str());
+    body["session"] = json!(handle.session());
+    body["epoch"] = json!(handle.epoch());
+    body
+}
+
+/// A context as JSON, in [`context_from_json`]'s field names, with the
+/// principal it acts for (the agent's own id when it names none).
+fn call_context_json(context: &CallContext) -> Value {
     json!({
         "agent_id": context.agent_id,
         "principal": context.principal(),
-        "namespace": handle.namespace().as_str(),
-        "session": handle.session(),
-        "epoch": handle.epoch(),
+        "namespace": context.namespace.as_ref().map(Namespace::as_str),
+        "session": context.session,
+        "epoch": context.epoch,
         "device": context.device,
         "request_id": context.request_id,
         "groups": context.groups,
         "attributes": context.attributes,
         "delegation": context.delegation,
+    })
+}
+
+/// An audit event as JSON, the same in every binding:
+///
+/// ```json
+/// {
+///   "at": "2026-12-02T10:00:00Z",
+///   "operation": "set_json",
+///   "action": "write",
+///   "target": {"namespace": "team-a", "ref": "main", "path": "/x", "id": null},
+///   "context": {"agent_id": "agent/a", "principal": "human/alice", ...},
+///   "decision": {"kind": "allow"},
+///   "outcome": {"kind": "succeeded", "commit": "ab12..."}
+/// }
+/// ```
+///
+/// `operation` is the [`ScopedRepo`] method, not the [`call`] operation
+/// name. A decision is `allow`, `deny` (with `reason`) or `allow_except`
+/// (with `except`, the path prefixes left out). An outcome is `allowed`,
+/// `denied` (with `reason`), `succeeded` (with `commit`, or null) or
+/// `failed` (with `code`). See [`AuditEvent`].
+pub fn audit_event_json(event: &AuditEvent) -> Value {
+    let decision = match &event.decision {
+        Decision::Allow => json!({ "kind": "allow" }),
+        Decision::Deny(reason) => json!({ "kind": "deny", "reason": reason }),
+        Decision::AllowExcept(prefixes) => json!({ "kind": "allow_except", "except": prefixes }),
+    };
+    let outcome = match &event.outcome {
+        AuditOutcome::Allowed => json!({ "kind": "allowed" }),
+        AuditOutcome::Denied { reason } => json!({ "kind": "denied", "reason": reason }),
+        AuditOutcome::Succeeded { commit } => json!({
+            "kind": "succeeded",
+            "commit": commit.as_ref().map(ToString::to_string),
+        }),
+        AuditOutcome::Failed { code } => json!({ "kind": "failed", "code": code }),
+    };
+    json!({
+        "at": event.at.to_rfc3339(),
+        "operation": event.operation,
+        "action": event.action.as_str(),
+        "target": {
+            "namespace": event.target.namespace.as_str(),
+            "ref": event.target.ref_name,
+            "path": event.target.path,
+            "id": event.target.id,
+        },
+        "context": call_context_json(&event.context),
+        "decision": decision,
+        "outcome": outcome,
+    })
+}
+
+/// What a bounded [`MemoryAuditSink`] has recorded since the last drain,
+/// taken from it: `{"events": [...], "dropped": n}`, the events as
+/// [`audit_event_json`] shows them, oldest first, and how many had no room
+/// (see [`MemoryAuditSink::bounded`]).
+pub fn audit_drain_json(sink: &MemoryAuditSink) -> Value {
+    let (events, dropped) = sink.drain_counting();
+    json!({
+        "events": events.iter().map(audit_event_json).collect::<Vec<_>>(),
+        "dropped": dropped,
     })
 }
 

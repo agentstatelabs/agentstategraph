@@ -202,6 +202,26 @@ impl Authorizer for DenyAll {
     }
 }
 
+/// Allows everything a handle does, except reading another namespace's
+/// commits by id or prefix ([`Action::ReadAcross`]). A handle already works
+/// only in its namespace, so this keeps it there: the HTTP server guards the
+/// handles of keys bound to a namespace with it (DESIGN.md Plan F t-007),
+/// and the bindings offer it as the `own_namespace` authorizer.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OwnNamespaceOnly;
+
+impl Authorizer for OwnNamespaceOnly {
+    fn check(&self, _: &CallContext, action: Action, target: &Target) -> Decision {
+        match action {
+            Action::ReadAcross => Decision::Deny(format!(
+                "the handle is bound to the namespace '{}'",
+                target.namespace.as_str()
+            )),
+            _ => Decision::Allow,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // What is recorded
 // ---------------------------------------------------------------------------
@@ -280,38 +300,90 @@ impl AuditSink for NoAudit {
 }
 
 /// Keeps events in memory, for tests and for hosts that ship them
-/// elsewhere in batches.
+/// elsewhere in batches. [`MemoryAuditSink::new`] keeps every event;
+/// [`MemoryAuditSink::bounded`] keeps at most a set number until drained.
 #[derive(Debug, Default)]
 pub struct MemoryAuditSink {
-    events: Mutex<Vec<AuditEvent>>,
+    held: Mutex<Held>,
+    capacity: Option<usize>,
+}
+
+/// What a [`MemoryAuditSink`] holds: its events, and how many it had no
+/// room for since the last drain.
+#[derive(Debug, Default)]
+struct Held {
+    events: Vec<AuditEvent>,
+    dropped: u64,
 }
 
 impl MemoryAuditSink {
-    /// An empty sink.
+    /// An empty sink that keeps every event.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// An empty sink that holds at most `capacity` events before refusing
+    /// an [`AuditOutcome::Allowed`] one, so under [`AuditMode::Required`]
+    /// allowed operations stop until the host drains it. Refusals and
+    /// outcomes, which can't stop anything, still go in until it holds
+    /// twice `capacity`; past that they're counted as dropped
+    /// ([`Self::dropped`]). A `capacity` of 0 is taken as 1.
+    pub fn bounded(capacity: usize) -> Self {
+        Self {
+            held: Mutex::default(),
+            capacity: Some(capacity.max(1)),
+        }
+    }
+
+    fn held(&self) -> std::sync::MutexGuard<'_, Held> {
+        self.held.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Every event recorded so far, oldest first.
     pub fn events(&self) -> Vec<AuditEvent> {
-        self.events
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.held().events.clone()
     }
 
     /// Take the events recorded so far, leaving the sink empty.
     pub fn drain(&self) -> Vec<AuditEvent> {
-        std::mem::take(&mut *self.events.lock().unwrap_or_else(|e| e.into_inner()))
+        self.drain_counting().0
+    }
+
+    /// Take the events recorded so far and the number dropped since the
+    /// last drain, leaving the sink empty and the count at 0.
+    pub fn drain_counting(&self) -> (Vec<AuditEvent>, u64) {
+        let mut held = self.held();
+        (
+            std::mem::take(&mut held.events),
+            std::mem::take(&mut held.dropped),
+        )
+    }
+
+    /// How many events a bounded sink had no room for since the last drain.
+    /// Under [`AuditMode::Required`], an allowed operation whose event had
+    /// no room didn't run; under [`AuditMode::BestEffort`] it ran.
+    pub fn dropped(&self) -> u64 {
+        self.held().dropped
     }
 }
 
 impl AuditSink for MemoryAuditSink {
     fn record(&self, event: &AuditEvent) -> Result<(), AuditError> {
-        self.events
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(event.clone());
+        let mut held = self.held();
+        if let Some(capacity) = self.capacity {
+            let limit = match event.outcome {
+                AuditOutcome::Allowed => capacity,
+                _ => capacity.saturating_mul(2),
+            };
+            if held.events.len() >= limit {
+                held.dropped += 1;
+                return Err(AuditError(format!(
+                    "the audit buffer holds {} events; drain it",
+                    held.events.len()
+                )));
+            }
+        }
+        held.events.push(event.clone());
         Ok(())
     }
 }

@@ -105,7 +105,7 @@ fn a_handle_writes_in_its_namespace_as_its_caller() {
     // Another namespace's handle doesn't see team-a's branches. A plain
     // repository's handles may read across namespaces by commit id, as
     // plain calls can (DESIGN.md Plan F t-005): only an authorizer refusing
-    // `ReadAcross` stops that, and bindings make plain handles.
+    // `ReadAcross` stops that, as a guarded repository's do (below).
     let b = team(repo, "team-b");
     assert!(call(b, "get", json!({ "path": "/x" })).is_err());
     let commit = written["commit"].as_str().unwrap();
@@ -229,5 +229,187 @@ fn bad_calls_answer_with_an_error_and_a_code() {
         serde_json::from_str(&text(agentstategraph_scoped_operations())).unwrap();
     assert_eq!(operations, agentstategraph::ops::OPERATIONS);
     agentstategraph_scoped_free(handle);
+    agentstategraph_free(repo);
+}
+
+// ---------------------------------------------------------------------------
+// Guarded repositories: checked handles
+// ---------------------------------------------------------------------------
+
+fn guarded(repo: *mut SgRepo, options: Value) -> Result<*mut SgGuarded, String> {
+    let options = CString::new(options.to_string()).unwrap();
+    let mut error: *mut c_char = ptr::null_mut();
+    let guarded = agentstategraph_guarded(repo, options.as_ptr(), &mut error);
+    if guarded.is_null() {
+        Err(text(error))
+    } else {
+        assert!(error.is_null());
+        Ok(guarded)
+    }
+}
+
+fn guarded_scoped(guarded: *mut SgGuarded, context: Value) -> *mut SgScoped {
+    let context = CString::new(context.to_string()).unwrap();
+    let mut error: *mut c_char = ptr::null_mut();
+    let handle = agentstategraph_guarded_scoped(guarded, context.as_ptr(), &mut error);
+    assert!(!handle.is_null(), "{}", text(error));
+    handle
+}
+
+fn drain(guarded: *mut SgGuarded) -> Value {
+    serde_json::from_str(&text(agentstategraph_guarded_audit_drain(guarded))).unwrap()
+}
+
+/// Members of team-a may read and write in it; nothing else is allowed.
+const TEAM_A_CEDAR: &str = r#"permit(principal in Group::"team-a", action in [Action::"read", Action::"write"], resource) when { context.situation.namespace == "team-a" };"#;
+
+fn cedar_policy() -> Value {
+    json!({
+        "path": "scoped/team-a", "version": 1, "situation": "scoped calls",
+        "situation_selector": {"kind": "always"},
+        "allow": [], "deny": [], "require_approval": [], "triggers": [], "required_fields": [],
+        "severity": "low", "proposed_by": "test",
+        "proposed_at": "2026-01-01T00:00:00Z", "active_from": "2026-01-01T00:00:00Z",
+        "external_evaluator": {"kind": "cedar", "source": {"kind": "inline", "body": TEAM_A_CEDAR}},
+    })
+}
+
+#[test]
+fn an_own_namespace_handle_cant_read_across() {
+    let repo = agentstategraph_new_memory();
+    let a = team(repo, "team-a");
+    let written = call(
+        a,
+        "set",
+        json!({ "path": "/x", "value": 1, "description": "write" }),
+    )
+    .unwrap();
+    let commit = written["commit"].as_str().unwrap();
+
+    let g = guarded(repo, json!({ "authorizer": "own_namespace" })).unwrap();
+    let b = guarded_scoped(
+        g,
+        json!({ "agent_id": "agent/team-b", "namespace": "team-b" }),
+    );
+    call(b, "init", json!({})).unwrap();
+    call(
+        b,
+        "set",
+        json!({ "path": "/y", "value": 2, "description": "write" }),
+    )
+    .unwrap();
+    let (code, _) = call(b, "get", json!({ "ref": commit, "path": "/x" })).unwrap_err();
+    assert_eq!(code, "commit_not_found");
+    assert_eq!(
+        call(b, "commit.get", json!({ "id": commit })).unwrap(),
+        Value::Null
+    );
+    // Audit is off unless asked for.
+    assert_eq!(drain(g)["code"], "invalid_operation");
+
+    agentstategraph_scoped_free(a);
+    agentstategraph_scoped_free(b);
+    agentstategraph_guarded_free(g);
+    agentstategraph_free(repo);
+}
+
+#[test]
+fn a_policy_handle_follows_stored_cedar_policies_and_is_audited() {
+    let repo = agentstategraph_new_memory();
+    agentstategraph_scoped_free(team(repo, "team-a"));
+    let (r, prefix, agent) = (
+        CString::new("main").unwrap(),
+        CString::new("/policies").unwrap(),
+        CString::new("host").unwrap(),
+    );
+    let store = agentstategraph_policy_store_new(repo, prefix.as_ptr(), agent.as_ptr());
+    let policy = CString::new(cedar_policy().to_string()).unwrap();
+    text(agentstategraph_policy_propose(
+        store,
+        r.as_ptr(),
+        policy.as_ptr(),
+    ));
+    let (path, who, why) = (
+        CString::new("scoped/team-a").unwrap(),
+        CString::new("human/root").unwrap(),
+        CString::new("for the test").unwrap(),
+    );
+    let ratified = text(agentstategraph_policy_ratify(
+        store,
+        r.as_ptr(),
+        path.as_ptr(),
+        who.as_ptr(),
+        why.as_ptr(),
+    ));
+    assert!(!ratified.contains("\"error\""), "{ratified}");
+
+    let g = guarded(repo, json!({ "authorizer": "policy", "audit": true })).unwrap();
+    let member = guarded_scoped(
+        g,
+        json!({ "agent_id": "agent/alice", "namespace": "team-a", "groups": ["team-a"] }),
+    );
+    let outsider = guarded_scoped(
+        g,
+        json!({ "agent_id": "agent/mallory", "namespace": "team-a", "groups": ["team-b"] }),
+    );
+    let set = json!({ "path": "/x", "value": 1, "description": "write" });
+    assert!(call(member, "set", set.clone()).unwrap()["commit"].is_string());
+    let (code, message) = call(outsider, "set", set).unwrap_err();
+    assert_eq!(code, "denied", "{message}");
+
+    let drained = drain(g);
+    let events = drained["ok"]["events"].as_array().unwrap();
+    let seen: Vec<(&str, &str, &str)> = events
+        .iter()
+        .map(|e| {
+            (
+                e["context"]["agent_id"].as_str().unwrap(),
+                e["operation"].as_str().unwrap(),
+                e["outcome"]["kind"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("agent/alice", "set_json", "allowed"),
+            ("agent/alice", "set_json", "succeeded"),
+            ("agent/mallory", "set_json", "denied"),
+        ]
+    );
+    assert_eq!(drained["ok"]["dropped"], 0);
+    assert!(drain(g)["ok"]["events"].as_array().unwrap().is_empty());
+
+    agentstategraph_scoped_free(member);
+    agentstategraph_scoped_free(outsider);
+    agentstategraph_guarded_free(g);
+    agentstategraph_policy_store_free(store);
+    agentstategraph_free(repo);
+}
+
+#[test]
+fn guard_options_are_checked() {
+    let repo = agentstategraph_new_memory();
+    assert!(guarded(repo, json!({})).unwrap_err().contains("authorizer"));
+    assert!(guarded(
+        repo,
+        json!({ "authorizer": "own_namespace", "audti": true })
+    )
+    .unwrap_err()
+    .contains("unknown guard option"));
+    let options = CString::new("not json").unwrap();
+    assert!(agentstategraph_guarded(repo, options.as_ptr(), ptr::null_mut()).is_null());
+    assert!(agentstategraph_guarded(ptr::null(), options.as_ptr(), ptr::null_mut()).is_null());
+    let context = CString::new(r#"{"agent_id":"a"}"#).unwrap();
+    assert!(
+        agentstategraph_guarded_scoped(ptr::null(), context.as_ptr(), ptr::null_mut()).is_null()
+    );
+    let g = guarded(repo, json!({ "authorizer": "own_namespace" })).unwrap();
+    let mut error: *mut c_char = ptr::null_mut();
+    let bad = CString::new(r#"{"agent_id":"a","namespace":"not valid!"}"#).unwrap();
+    assert!(agentstategraph_guarded_scoped(g, bad.as_ptr(), &mut error).is_null());
+    assert!(text(error).contains("namespace"));
+    agentstategraph_guarded_free(g);
+    agentstategraph_guarded_free(ptr::null_mut());
     agentstategraph_free(repo);
 }

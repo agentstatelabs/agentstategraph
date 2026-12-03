@@ -693,3 +693,97 @@ fn a_plain_repositorys_handles_allow_everything_and_record_nothing() {
         Err(RepoError::ReservedPath(_))
     ));
 }
+
+// ---------------------------------------------------------------------------
+// Own namespace only, and a bounded audit buffer
+// ---------------------------------------------------------------------------
+
+/// `OwnNamespaceOnly` refuses reading another namespace's commit by id, and
+/// nothing a handle does in its own namespace.
+#[test]
+fn own_namespace_only_refuses_only_reading_across() {
+    let storage: Arc<dyn Storage + Send + Sync> = Arc::new(MemoryStorage::new());
+    let plain = Repository::from_shared(Arc::clone(&storage));
+    plain.init().unwrap();
+    let team = |name: &str| {
+        CallContext::new(format!("agent/{name}")).with_namespace(Namespace::new(name).unwrap())
+    };
+    let a = plain.scoped(team("team-a")).unwrap();
+    a.init().unwrap();
+    let theirs = a
+        .set_json("main", "/x", &json!(1), opts("team-a's"))
+        .unwrap();
+
+    let sink = Arc::new(MemoryAuditSink::new());
+    let guarded = Repository::from_shared(storage)
+        .guarded(Arc::new(agentstategraph::OwnNamespaceOnly))
+        .with_audit_sink(Arc::clone(&sink) as Arc<dyn AuditSink>);
+    let b = guarded.scoped(team("team-b")).unwrap();
+    b.init().unwrap();
+    let ours = b
+        .set_json("main", "/y", &json!(2), opts("team-b's"))
+        .unwrap();
+    assert_eq!(b.get_json("main", "/y").unwrap(), json!(2));
+    assert!(b.get_commit(&ours).unwrap().is_some());
+
+    // Another namespace's commit reads as not found.
+    assert!(b.get_commit(&theirs).unwrap().is_none());
+    let by_id = b.get_json(&theirs.to_string(), "/x");
+    assert!(
+        matches!(by_id, Err(RepoError::CommitNotFound(_))),
+        "{by_id:?}"
+    );
+    let refused: Vec<_> = sink
+        .events()
+        .into_iter()
+        .filter(|e| e.action == Action::ReadAcross)
+        .collect();
+    assert_eq!(refused.len(), 2, "both refusals are recorded");
+    assert!(matches!(
+        &refused[0].outcome,
+        AuditOutcome::Denied { reason } if reason.contains("team-b")
+    ));
+
+    // A plain handle still may.
+    let plain_b = plain.scoped(team("team-b")).unwrap();
+    assert!(plain_b.get_commit(&theirs).unwrap().is_some());
+}
+
+/// A bounded sink refuses an allowed operation's event once full, so under
+/// required audit the operation doesn't run, until the host drains it.
+#[test]
+fn a_bounded_sink_holds_allowed_operations_until_drained() {
+    let storage: Arc<dyn Storage + Send + Sync> = Arc::new(MemoryStorage::new());
+    Repository::from_shared(Arc::clone(&storage))
+        .init()
+        .unwrap();
+    let sink = Arc::new(MemoryAuditSink::bounded(2));
+    let guarded = Repository::from_shared(Arc::clone(&storage))
+        .guarded(Arc::new(AllowAll))
+        .with_audit_sink(Arc::clone(&sink) as Arc<dyn AuditSink>);
+    let scoped = guarded.scoped(caller()).unwrap();
+    scoped.get_json("main", "/").unwrap();
+    scoped.get_json("main", "/").unwrap();
+    let full = scoped.get_json("main", "/");
+    assert!(matches!(full, Err(RepoError::AuditFailed(_))), "{full:?}");
+    assert_eq!(sink.dropped(), 1);
+    let (events, dropped) = sink.drain_counting();
+    assert_eq!((events.len(), dropped), (2, 1));
+    assert_eq!(sink.dropped(), 0, "a drain resets the count");
+    scoped.get_json("main", "/").unwrap();
+
+    // Refusals still go in past the capacity, up to twice it.
+    let sink = Arc::new(MemoryAuditSink::bounded(1));
+    let denied = Repository::from_shared(storage)
+        .guarded(Arc::new(DenyAll))
+        .with_audit_sink(Arc::clone(&sink) as Arc<dyn AuditSink>);
+    let scoped = denied.scoped(caller()).unwrap();
+    for _ in 0..3 {
+        assert!(matches!(
+            scoped.get_json("main", "/"),
+            Err(RepoError::Denied { .. })
+        ));
+    }
+    assert_eq!(sink.events().len(), 2);
+    assert_eq!(sink.dropped(), 1);
+}
