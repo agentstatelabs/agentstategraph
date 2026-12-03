@@ -7,6 +7,9 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Fixed
+- **CI runs the WASM binding's wasm32 tests,** under Node, on GitLab and GitHub. Nothing ran them before, and three had stopped compiling: `parity.rs` and `policy.rs` built their repository on `SqliteStorage`, which wasm32 doesn't have, and `taint.rs` and `policy.rs` still called `set` and `SessionManager::create` with their old arguments. They now use the binding's own `IndexedDbStorage`, in memory until the JS bridge drains it, and the current signatures; all 33 pass. `.ci/wasm-test.sh` runs them with a wasm-bindgen test runner pinned, with its checksum, to Cargo.lock's wasm-bindgen version, and fails with what to update when the lockfile moves.
+
 ## [v1.9.0] — 2026-12-01
 
 Plan F is complete. Every language binding and the C ABI can now make a scoped handle for one caller, through one shared JSON operation set. Taints and reminders belong to a namespace: a handle lists, changes and is blocked by only its namespace's, and records without one stay store-wide. Merge bases and the seal check on a rewind of `main` read only the commits that changed, not the whole history, using stored commit generations and a sealed-commit index. On Postgres at 100,000 commits, a merge base now takes milliseconds instead of 15 s. `AsyncRepository` runs calls on tokio's blocking pool, behind the new `async` feature. SQLite schema 4 and Postgres schema 11 are expand migrations: a 1.8.0 build keeps working on a database this release has upgraded.

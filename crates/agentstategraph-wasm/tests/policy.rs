@@ -1,17 +1,17 @@
 //! PolicyStore wasm-bindgen binding tests.
 //!
 //! Mirrors the Python `test_policy.py` scenario set end-to-end through
-//! the `WasmPolicyStore` wrapper. Runs under `wasm-bindgen-test` on a
-//! a SqliteStorage-backed repository so the browser runtime (IndexedDB)
-//! is not required. Also audits the 0.6.5 Session + 0.6.0 Task
+//! the `WasmPolicyStore` wrapper. Runs under `wasm-bindgen-test` on the
+//! binding's own `IndexedDbStorage`, which stays in memory until the JS
+//! bridge drains it, so no browser is needed. Also audits the 0.6.5 Session + 0.6.0 Task
 //! extension-field round-trip paths per §6 of the 0.7.0-beta.1 plan.
 
 #![cfg(target_arch = "wasm32")]
 
 use std::sync::Arc;
 
-use agentstategraph::Repository;
-use agentstategraph_storage::SqliteStorage;
+use agentstategraph::{CreateSessionParams, Repository};
+use agentstategraph_storage::IndexedDbStorage;
 use agentstategraph_tasks::{AddTaskOptions, TaskStore};
 use agentstategraph_wasm::WasmPolicyStore;
 
@@ -25,9 +25,7 @@ extern crate hex;
 // wasm_bindgen_test_configure!(run_in_browser); // drop to allow --node tests
 
 fn new_repo() -> Arc<Repository> {
-    let repo = Repository::new(Box::new(
-        SqliteStorage::in_memory().expect("in-memory sqlite"),
-    ));
+    let repo = Repository::new(Box::new(IndexedDbStorage::new("policy-test")));
     repo.init().expect("init");
     // Seed an initial commit so `main` is resolvable and session
     // creation can pick up a head.
@@ -400,10 +398,10 @@ fn session_roundtrip_via_manager() {
             "agent/planner",
             "main",
             head,
-            None,
-            None,
-            None,
-            Some("/plans/".to_string()),
+            CreateSessionParams {
+                path_scope: Some("/plans/".to_string()),
+                ..Default::default()
+            },
         )
         .unwrap();
     assert_eq!(s.agent_id, "agent/planner");
@@ -700,7 +698,12 @@ fn test_wasm_session_scope_tenant_field_round_trips() {
     let mgr = repo.sessions();
     let head = repo.log("main", 1).unwrap().into_iter().next().unwrap().id;
     let mut s: Session = mgr
-        .create("agent/tenant-worker", "main", head, None, None, None, None)
+        .create(
+            "agent/tenant-worker",
+            "main",
+            head,
+            CreateSessionParams::default(),
+        )
         .unwrap();
     // No scope_tenant set initially → null on the wire.
     let encoded = serde_json::to_string(&s).unwrap();

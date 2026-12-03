@@ -24,6 +24,7 @@ fn new_asg() -> WasmAgentStateGraph {
         None,
         None,
         None,
+        None,
     )
     .expect("bootstrap");
     asg

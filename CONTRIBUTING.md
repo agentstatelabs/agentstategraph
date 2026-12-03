@@ -45,6 +45,20 @@ The bindings are tested from Python (`bindings/python/tests/*.py`), not from
 Rust — that crate builds no Rust test harness, because `pyo3/extension-module`
 does not link libpython and such a harness aborts on load.
 
+### Testing the WASM binding (optional)
+
+`cargo test` runs the WASM binding's native tests. Its wasm32 tests
+(`crates/agentstategraph-wasm/tests`) run under Node, with
+[wasm-pack](https://rustwasm.github.io/wasm-pack/):
+
+```
+rustup target add wasm32-unknown-unknown
+wasm-pack test --node crates/agentstategraph-wasm
+```
+
+CI runs them with `.ci/wasm-test.sh`, which pins the test runner to the
+wasm-bindgen version in `Cargo.lock`.
+
 ## Project Structure
 
 ```

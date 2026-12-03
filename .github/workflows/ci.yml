@@ -110,6 +110,30 @@ jobs:
           cargo test --locked -p agentstategraph-storage --features postgres-tls,memory --lib
           PATH="$PGBIN:$PATH" scripts/test-postgres.sh --tls
 
+  # The WASM binding's wasm32 tests (crates/agentstategraph-wasm/tests),
+  # under Node. .ci/wasm-test.sh pins the wasm-bindgen test runner to
+  # Cargo.lock's version. The binding's native tests run in `test`.
+  wasm:
+    name: wasm binding (Node)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (pinned via rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.96.0"
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: WASM tests
+        run: sh .ci/wasm-test.sh
+
   swift:
     name: swift binding (macOS)
     runs-on: macos-15
