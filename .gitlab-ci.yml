@@ -152,6 +152,22 @@ test:
     paths: [target/debug/deps/libagentstategraph_ffi.so]
     expire_in: 1 day
 
+# The WASM binding's wasm32 tests (crates/agentstategraph-wasm/tests), under
+# Node. Nothing ran them before, and three stopped compiling unnoticed.
+# .ci/wasm-test.sh pins the wasm-bindgen test runner to Cargo.lock's version.
+# The binding's native tests run in the test job.
+wasm:
+  stage: test
+  needs: []
+  variables:
+    NODE_VERSION: "20.18.1"
+  script:
+    - if sh .ci/already-tested.sh; then exit 0; fi
+    - rustup target add wasm32-unknown-unknown
+    - curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.gz" | tar -xz -C /opt
+    - export PATH="/opt/node-v${NODE_VERSION}-linux-x64/bin:$PATH"
+    - sh .ci/wasm-test.sh
+
 # The .NET binding's tests (bindings/dotnet), in the .NET SDK image on a light
 # slot, against the C library the test job built. They run when something
 # .NET reaches changes; a merge to main that the merge request already tested
