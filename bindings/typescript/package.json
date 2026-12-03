@@ -1,6 +1,6 @@
 {
   "name": "agentstategraph",
-  "version": "1.9.0",
+  "version": "1.10.0",
   "description": "AI-native versioned state store for intent-based systems",
   "main": "index.js",
   "types": "index.d.ts",

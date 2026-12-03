@@ -7,6 +7,10 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [v1.10.0] — 2026-12-03
+
+Checked handles reach the C ABI and every binding. A host opens a guarded repository from JSON options, and the handles it makes are checked by an authorizer. `own_namespace` keeps a handle to its own namespace's commits. `policy` judges every call by the store's ratified policies, with Cedar in process. No handle can delete the ref the policies are read from, or create a branch by its name. A bounded audit buffer holds every decision and outcome until the host drains it. CI now runs the WASM binding's wasm32 tests. Storage is unchanged: SQLite stays at schema 4 and Postgres at 11.
+
 ### Added
 - **Checked handles in the C ABI and every binding** (DESIGN.md Plan F, "checked handles in the bindings"). Since 1.9.0 a binding's handles were plain, so a handle bound to one namespace could read another namespace's commit by id. A host now opens a guarded repository and makes checked handles from it.
   - **Two authorizers.** `own_namespace` refuses only reading across: another namespace's commit by id or prefix reads as not found, as through the HTTP server. `policy` judges every call by the store's ratified policies, with Cedar evaluated in process, and refuses a call no policy decides unless `allow_unmatched` is set. `policy_ref`, `policy_prefix` (`/policies` or a path inside it, where handles can't write) and `tenant` choose the policies.
