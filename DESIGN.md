@@ -966,10 +966,29 @@ the store; an audit buffer the host drains; a new capability).
   `agentstategraph_guarded_free`. Every binding has `guarded(options)`, with
   `scoped(context)` and an audit drain. The capability is
   `checked_handles`.
-- **Left open.** `main` can't be deleted, so with the default `policy_ref`
-  no handle can move the policies' ref back. With another `policy_ref`, a
-  checked handle in the default namespace could delete that branch and
-  re-create it from an older commit, unless a policy denies it.
+- **The policy ref stays put.** A handle's commits can't change the
+  policies: its view refuses a commit, merge or other ref move that changes
+  `/policies`. But creating a ref changes no existing one, and `main` is
+  the only ref that can't be deleted. So with another `policy_ref`, a
+  checked handle in the default namespace could delete the policy ref,
+  unless a policy denied it. Every later call was then refused, since the
+  policies couldn't be read, until something outside the guard (the host,
+  a plain handle, another guarded repository's handle) created the branch
+  again, perhaps from an older commit with older policies. `Guarded` now
+  wraps the `PolicyAuthorizer` in a guard that refuses `DeleteRef` and
+  `Branch` on `policy_ref`, in the namespace the policies are read from,
+  before the policies are asked: `branch.delete` and `branch.create` of
+  that name answer `denied`, whatever the policies say. Branching from it,
+  writing to it outside `/policies`, and a branch of that name in another
+  namespace are left to the policies.
+- **Still the host's.** Each guarded repository guards only its own
+  `policy_ref`: plain handles over the same storage, and another guarded
+  repository's handles, can still delete or re-create it. A guarded
+  repository opened over a forked namespace's repository reads its
+  policies from that namespace. Deleting that namespace is `Admin`, which
+  the guard can't tell from other store-wide work, so it's left to the
+  policies. It takes the policy ref with it, and every call is then
+  refused.
 
 *Then (t-006): host performance.* Measured first, at 100,000 commits
 (`tests/host_perf_bench.rs`, run by hand): a merge base of two short

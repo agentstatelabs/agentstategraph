@@ -20,7 +20,9 @@
 //!     for keys bound to a namespace.
 //!   - `policy`: a [`PolicyAuthorizer`] over the store's ratified policies,
 //!     with in-process Cedar when the binding registers it (every shipped
-//!     binding does). A call no policy decides is refused.
+//!     binding does). A call no policy decides is refused. Whatever the
+//!     policies say, a handle can't delete the ref they're read from or
+//!     create a branch by its name (see [What it shares](#what-it-shares)).
 //! - For `policy` only:
 //!   - `policy_ref`: the ref the policies are read from. Default `main`.
 //!   - `policy_prefix`: where they are under it: `/policies` (the default)
@@ -49,13 +51,25 @@
 //! writes weren't checked, can't be committed through a checked one. A
 //! handle keeps working after the guarded repository is dropped, but its
 //! audit events can then no longer be drained.
+//!
+//! Under `policy`, the policies are read from the repository's own
+//! namespace at `policy_ref`, where a handle with no `namespace` works. A
+//! handle can't change them through a commit: writes under `/policies` are
+//! refused, and so is a merge or other ref move that changes them. Creating
+//! a ref changes no existing one, though, so a deleted policy ref could be
+//! re-created from an older commit, rewinding the policies. So in that
+//! namespace a handle's `DeleteRef` and `Branch` on `policy_ref` are
+//! refused before the policies are asked. Each guarded repository guards
+//! its own `policy_ref` only: plain handles over the same storage, and a
+//! second guarded repository's handles, do what they're allowed to.
 
 use std::sync::Arc;
 
 use agentstategraph::{
-    AuditSink, Authorizer, CallContext, GuardedRepository, MemoryAuditSink, OwnNamespaceOnly,
-    POLICIES_PATH, RepoError, Repository, ScopedRepo,
+    Action, AuditSink, Authorizer, CallContext, Decision, GuardedRepository, MemoryAuditSink,
+    OwnNamespaceOnly, POLICIES_PATH, RepoError, Repository, ScopedRepo, Target,
 };
+use agentstategraph_core::Namespace;
 use serde_json::{Map, Value};
 
 use crate::authorizer::PolicyAuthorizer;
@@ -232,12 +246,13 @@ impl Guarded {
         })
     }
 
-    /// The authorizer `"policy"` options describe.
+    /// The authorizer `"policy"` options describe: the policies, behind a
+    /// guard on the ref they're read from.
     fn policy_authorizer(
         repo: &Arc<Repository>,
         map: &Map<String, Value>,
         evaluators: Option<Arc<ExternalEvaluatorRegistry>>,
-    ) -> Result<PolicyAuthorizer, RepoError> {
+    ) -> Result<PolicyRefGuard, RepoError> {
         let prefix = string(map, "policy_prefix")?.unwrap_or(POLICIES_PATH);
         if !inside_policies(prefix) {
             return Err(bad(format!(
@@ -249,15 +264,19 @@ impl Guarded {
         if let Some(evaluators) = evaluators {
             store = store.with_external_evaluators(evaluators);
         }
-        let mut authorizer =
-            PolicyAuthorizer::new(store, string(map, "policy_ref")?.unwrap_or("main"));
+        let policy_ref = string(map, "policy_ref")?.unwrap_or("main");
+        let mut authorizer = PolicyAuthorizer::new(store, policy_ref);
         if let Some(tenant) = string(map, "tenant")? {
             authorizer = authorizer.with_tenant(tenant);
         }
         if boolean(map, "allow_unmatched")? {
             authorizer = authorizer.allow_when_no_policy_matches();
         }
-        Ok(authorizer)
+        Ok(PolicyRefGuard {
+            policies: authorizer,
+            namespace: repo.namespace().clone(),
+            policy_ref: policy_ref.to_string(),
+        })
     }
 
     /// A checked handle for `context`, as [`GuardedRepository::scoped`].
@@ -297,6 +316,40 @@ impl Guarded {
     /// The guarded repository itself.
     pub fn repository(&self) -> &GuardedRepository {
         &self.repo
+    }
+}
+
+/// A `policy` guarded repository's authorizer: refuses a handle's
+/// [`Action::DeleteRef`] and [`Action::Branch`] on the ref the policies are
+/// read from, in the namespace they're read from, and leaves every other
+/// call to the policies. A handle's commits can't change the policies, but
+/// creating a ref changes no existing one, so a deleted policy ref could
+/// otherwise be re-created from an older commit, and the policies with it.
+struct PolicyRefGuard {
+    policies: PolicyAuthorizer,
+    namespace: Namespace,
+    policy_ref: String,
+}
+
+impl PolicyRefGuard {
+    /// Whether `action` on `target` would delete or create the policy ref.
+    fn moves_the_policy_ref(&self, action: Action, target: &Target) -> bool {
+        matches!(action, Action::DeleteRef | Action::Branch)
+            && target.namespace == self.namespace
+            && target.ref_name.as_deref() == Some(self.policy_ref.as_str())
+    }
+}
+
+impl Authorizer for PolicyRefGuard {
+    fn check(&self, ctx: &CallContext, action: Action, target: &Target) -> Decision {
+        if self.moves_the_policy_ref(action, target) {
+            return Decision::Deny(format!(
+                "'{}' holds the policies this handle is judged by: a handle can't \
+                 delete it or create a branch by its name",
+                self.policy_ref
+            ));
+        }
+        self.policies.check(ctx, action, target)
     }
 }
 

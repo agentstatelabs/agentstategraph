@@ -132,18 +132,23 @@ fn own_namespace_handles_stay_home() {
 
 /// Members of team-a may read, write and branch in it.
 fn team_a_policy() -> Policy {
+    allowing("scoped/team-a", "team-a", &["read", "write", "branch"])
+}
+
+/// A policy at `path` that allows `actions` in `namespace`.
+fn allowing(path: &str, namespace: &str, actions: &[&str]) -> Policy {
     Policy {
-        path: "scoped/team-a".into(),
+        path: path.into(),
         version: 0,
-        situation: "team-a's own namespace".into(),
+        situation: format!("{namespace}'s own namespace"),
         situation_selector: Selector::Eq {
             key: "namespace".into(),
-            value: "team-a".into(),
+            value: namespace.into(),
         },
-        allow: ["read", "write", "branch"]
-            .into_iter()
+        allow: actions
+            .iter()
             .map(|action| AuthorizedAction {
-                action: action.into(),
+                action: (*action).into(),
                 condition: None,
                 preconditions: vec![],
             })
@@ -169,11 +174,15 @@ fn team_a_policy() -> Policy {
 }
 
 fn ratify(repo: &Arc<Repository>, policy: Policy) {
+    ratify_on(repo, "main", policy);
+}
+
+fn ratify_on(repo: &Arc<Repository>, ref_name: &str, policy: Policy) {
     let store = PolicyStore::new(Arc::clone(repo), "/policies", "host");
     let path = policy.path.clone();
-    store.propose("main", policy).unwrap();
+    store.propose(ref_name, policy).unwrap();
     store
-        .ratify("main", &path, "human/root", "for the test")
+        .ratify(ref_name, &path, "human/root", "for the test")
         .unwrap();
 }
 
@@ -247,6 +256,103 @@ fn policy_handles_follow_the_stores_policies() {
         write(&b, "/policies/scoped/team-a")["code"],
         "reserved_path"
     );
+}
+
+/// With a `policy_ref` other than `main`, a handle in the namespace the
+/// policies are read from can't delete that ref or create a branch by its
+/// name, even where the policies allow both: it can't rewind the policies
+/// it's judged by to an older commit. Other branches work as the policies
+/// say, and so does a branch of that name in another namespace.
+#[test]
+fn handles_cant_move_the_policy_ref() {
+    let repo = repo();
+    plain_team(&repo, "team-a");
+    repo.branch("policies", "main").unwrap();
+    // Callers in the default namespace may read, write, branch and delete
+    // branches. A later policy lets team-a do the same in its own.
+    let everything = ["read", "write", "branch", "delete_ref"];
+    ratify_on(
+        &repo,
+        "policies",
+        allowing("scoped/default", "default", &everything),
+    );
+    let older = repo.head("policies").unwrap();
+    ratify_on(
+        &repo,
+        "policies",
+        allowing("scoped/team-a", "team-a", &everything),
+    );
+    let current = repo.head("policies").unwrap();
+
+    let guarded = Guarded::from_json(
+        &repo,
+        &json!({ "authorizer": "policy", "policy_ref": "policies" }),
+        None,
+    )
+    .unwrap();
+    // No namespace: the default one, where the policies are read from.
+    let caller = ops::context_from_json(&json!({
+        "agent_id": "agent/caller",
+        "principal": "human/caller",
+    }))
+    .unwrap();
+    let handle = guarded.scoped(caller).unwrap();
+
+    let refused = |reply: Value| {
+        assert_eq!(reply["code"], "denied", "{reply}");
+        assert!(
+            reply["error"]
+                .as_str()
+                .unwrap()
+                .contains("'policies' holds the policies"),
+            "{reply}"
+        );
+    };
+    refused(call(
+        &handle,
+        "branch.delete",
+        json!({ "name": "policies" }),
+    ));
+    refused(call(
+        &handle,
+        "branch.create",
+        json!({ "name": "policies", "from": older.to_string() }),
+    ));
+    assert_eq!(repo.head("policies").unwrap(), current);
+
+    // Other branches work, one made from the policy ref included, and the
+    // policy ref takes writes outside /policies like any branch.
+    let made = call(
+        &handle,
+        "branch.create",
+        json!({ "name": "feature", "from": "policies" }),
+    );
+    assert_eq!(made["ok"]["commit"], current.to_string(), "{made}");
+    assert_eq!(
+        call(&handle, "branch.delete", json!({ "name": "feature" }))["ok"]["deleted"],
+        true
+    );
+    let written = call(
+        &handle,
+        "set",
+        json!({ "ref": "policies", "path": "/x", "value": 1, "description": "write" }),
+    );
+    assert!(written["ok"]["commit"].is_string(), "{written}");
+
+    // team-a's own `policies` branch isn't the one the policies are read
+    // from, so its handles may delete and re-create it.
+    let a = guarded.scoped(team("team-a")).unwrap();
+    let made = call(
+        &a,
+        "branch.create",
+        json!({ "name": "policies", "from": "main" }),
+    );
+    assert!(made["ok"]["commit"].is_string(), "{made}");
+    assert_eq!(
+        call(&a, "branch.delete", json!({ "name": "policies" }))["ok"]["deleted"],
+        true
+    );
+    assert!(call(&a, "branch.create", json!({ "name": "policies" }))["ok"]["commit"].is_string());
 }
 
 /// A full audit buffer stops allowed operations until the host drains it,
