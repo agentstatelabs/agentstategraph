@@ -19,6 +19,7 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 - **Go: a scoped call answering `null` was taken for a failure.** `Scoped.Call("commit.get", ...)` for a commit the handle can't see, and any other operation whose result is `null`, returned an error with no code. It now returns `null`.
+- **CI runs the WASM binding's wasm32 tests,** under Node, on GitLab and GitHub. Nothing ran them before, and three had stopped compiling: `parity.rs` and `policy.rs` built their repository on `SqliteStorage`, which wasm32 doesn't have, and `taint.rs` and `policy.rs` still called `set` and `SessionManager::create` with their old arguments. They now use the binding's own `IndexedDbStorage`, in memory until the JS bridge drains it, and the current signatures; all 33 pass. `.ci/wasm-test.sh` runs them with a wasm-bindgen test runner pinned, with its checksum, to Cargo.lock's wasm-bindgen version, and fails with what to update when the lockfile moves.
 
 ## [v1.9.0] — 2026-12-01
 
