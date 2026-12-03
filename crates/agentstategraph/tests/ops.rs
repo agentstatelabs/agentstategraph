@@ -102,3 +102,85 @@ fn contexts_read_from_json() {
         assert!(ops::context_from_json(&bad).is_err(), "{bad}");
     }
 }
+
+/// Audit events come out as the same JSON in every binding.
+#[test]
+fn audit_events_read_as_json() {
+    use agentstategraph::{AuditSink, MemoryAuditSink, OwnNamespaceOnly};
+    use std::sync::Arc;
+
+    let storage: Arc<dyn agentstategraph_storage::Storage + Send + Sync> =
+        Arc::new(MemoryStorage::new());
+    let plain = Repository::from_shared(Arc::clone(&storage));
+    plain.init().unwrap();
+    // A commit in another namespace.
+    let other = plain
+        .scoped(CallContext::new("agent/b").with_namespace(Namespace::new("team-b").unwrap()))
+        .unwrap();
+    ops::call(&other, "init", &json!({})).unwrap();
+    let elsewhere = ops::call(
+        &other,
+        "set",
+        &json!({ "path": "/y", "value": 2, "description": "theirs" }),
+    )
+    .unwrap()["commit"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let sink = Arc::new(MemoryAuditSink::bounded(10));
+    let guarded = Repository::from_shared(storage)
+        .guarded(Arc::new(OwnNamespaceOnly))
+        .with_audit_sink(Arc::clone(&sink) as Arc<dyn AuditSink>);
+    let handle = guarded
+        .scoped(
+            CallContext::new("agent/a")
+                .with_principal("human/alice")
+                .with_request_id("r-1"),
+        )
+        .unwrap();
+    let written = ops::call(
+        &handle,
+        "set",
+        &json!({ "path": "/x", "value": 1, "description": "write" }),
+    )
+    .unwrap();
+    // Another namespace's commit: refused as reading across.
+    assert_eq!(
+        ops::call(&handle, "commit.get", &json!({ "id": elsewhere })).unwrap(),
+        Value::Null
+    );
+
+    let drained = ops::audit_drain_json(&sink);
+    assert_eq!(drained["dropped"], 0);
+    let events = drained["events"].as_array().unwrap();
+    assert_eq!(events[0]["operation"], "set_json");
+    assert_eq!(events[0]["action"], "write");
+    assert_eq!(
+        events[0]["target"],
+        json!({ "namespace": "default", "ref": "main", "path": "/x", "id": null })
+    );
+    assert_eq!(events[0]["context"]["agent_id"], "agent/a");
+    assert_eq!(events[0]["context"]["principal"], "human/alice");
+    assert_eq!(events[0]["context"]["request_id"], "r-1");
+    assert_eq!(events[0]["decision"], json!({ "kind": "allow" }));
+    assert_eq!(events[0]["outcome"], json!({ "kind": "allowed" }));
+    assert_eq!(
+        events[1]["outcome"],
+        json!({ "kind": "succeeded", "commit": written["commit"] })
+    );
+    assert!(events[0]["at"].as_str().is_some_and(|t| t.contains('T')));
+    let across = events
+        .iter()
+        .find(|e| e["action"] == "read_across")
+        .expect("the refusal is recorded");
+    assert_eq!(across["decision"]["kind"], "deny");
+    assert_eq!(across["outcome"]["kind"], "denied");
+    assert_eq!(across["target"]["id"], elsewhere);
+    assert!(
+        ops::audit_drain_json(&sink)["events"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "a drain takes them"
+    );
+}

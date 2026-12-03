@@ -32,6 +32,8 @@ agentstategraph-sync-http = { workspace = true, features = ["client"] }
 agentstategraph-core = { workspace = true }
 agentstategraph-migrate = { workspace = true }
 agentstategraph-policy = { workspace = true }
+# In-process Cedar for guarded repositories' policy authorizers.
+agentstategraph-policy-cedar = { workspace = true }
 agentstategraph-storage = { workspace = true, features = ["sqlite"] }
 agentstategraph-tasks = { workspace = true }
 agentstategraph-taint = { workspace = true }

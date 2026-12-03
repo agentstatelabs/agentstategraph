@@ -15,6 +15,7 @@ typedef void* SgRepo;
 typedef void* SgTaskStore;
 typedef void* SgPolicyStore;
 typedef void* SgScoped;
+typedef void* SgGuarded;
 
 /* Repository */
 extern SgRepo agentstategraph_new_memory();
@@ -46,6 +47,14 @@ extern char* agentstategraph_scoped_call(SgScoped handle, const char* operation,
     const char* request_json);
 extern char* agentstategraph_scoped_operations(void);
 extern void agentstategraph_scoped_free(SgScoped handle);
+
+/* Guarded repositories: checked scoped handles. options_json names an
+ * authorizer ("own_namespace" or "policy") and, optionally, audit. */
+extern SgGuarded agentstategraph_guarded(SgRepo repo, const char* options_json, char** error_out);
+extern SgScoped agentstategraph_guarded_scoped(SgGuarded guarded, const char* context_json,
+    char** error_out);
+extern char* agentstategraph_guarded_audit_drain(SgGuarded guarded);
+extern void agentstategraph_guarded_free(SgGuarded guarded);
 
 /* TaskStore */
 extern SgTaskStore agentstategraph_taskstore_new(SgRepo repo, const char* prefix, const char* agent_id);

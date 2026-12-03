@@ -2175,9 +2175,12 @@ fn py_json(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<serde_json::Val
 }
 
 /// One caller's handle on a repository (DESIGN.md Plan F t-012), from
-/// `AgentStateGraph.scoped(context)`. It works in the context's namespace and
-/// stamps the context's agent, principal, delegation and device on every
-/// commit. It allows every operation, as a plain repository's handles do.
+/// `AgentStateGraph.scoped(context)` or `GuardedRepository.scoped(context)`.
+/// It works in the context's namespace and stamps the context's agent,
+/// principal, delegation and device on every commit. One from
+/// `AgentStateGraph.scoped` allows every operation, as a plain repository's
+/// handles do; one from a `GuardedRepository` is checked, and a refused call
+/// raises `ScopedCallError("denied", ...)`.
 ///
 /// `call(operation, request)` runs any operation of the shared set
 /// (`ScopedRepository.operations()`); `get`, `set` and `delete` are typed
@@ -2288,11 +2291,78 @@ impl AgentStateGraph {
     }
 }
 
+/// A guarded repository (DESIGN.md Plan F, "checked handles in the
+/// bindings"), from `AgentStateGraph.guarded(options)`: its `scoped`
+/// handles go through an authorizer, and, with `"audit": True`, every
+/// decision and outcome is recorded for `audit_drain`.
+#[pyclass]
+struct GuardedRepository {
+    inner: agentstategraph_policy::Guarded,
+}
+
+#[pymethods]
+impl GuardedRepository {
+    /// A checked handle for the caller `context` describes, as
+    /// `AgentStateGraph.scoped` takes it. Raises when the context doesn't
+    /// hold.
+    fn scoped(&self, py: Python<'_>, context: &Bound<'_, PyAny>) -> PyResult<ScopedRepository> {
+        let handle = self
+            .inner
+            .scoped_json(&py_json(py, context)?)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(ScopedRepository { handle })
+    }
+
+    /// Take the audit events recorded since the last drain: a dict with
+    /// `events` (each with `at`, `operation`, `action`, `target`,
+    /// `context`, `decision` and `outcome`) and `dropped` (how many had no
+    /// room). Raises `ScopedCallError` when opened without `"audit": True`.
+    fn audit_drain(&self, py: Python<'_>) -> PyResult<PyObject> {
+        match self.inner.audit_drain() {
+            Ok(value) => json_to_py(py, &value),
+            Err(e) => Err(ScopedCallError::new_err((e.code(), e.to_string()))),
+        }
+    }
+
+    /// The authorizer its options named: `own_namespace` or `policy`.
+    #[getter]
+    fn authorizer(&self) -> &'static str {
+        self.inner.authorizer()
+    }
+}
+
+#[pymethods]
+impl AgentStateGraph {
+    /// A guarded repository over this one's storage, whose handles are
+    /// checked. `options` is a dict:
+    ///
+    /// - `authorizer` (required): `own_namespace`, which allows everything
+    ///   but reading another namespace's commits by id or prefix, or
+    ///   `policy`, which judges every call by the store's ratified policies
+    ///   (Cedar included) and refuses one no policy decides;
+    /// - for `policy`: `policy_ref` (default `main`), `policy_prefix`
+    ///   (`/policies` or a path inside it), `tenant`, `allow_unmatched`;
+    /// - `audit` (default False), with `audit_capacity` (default 10000) and
+    ///   `audit_mode` (`required` or `best_effort`).
+    ///
+    /// Raises on an unknown or ill-matched option.
+    fn guarded(&self, py: Python<'_>, options: &Bound<'_, PyAny>) -> PyResult<GuardedRepository> {
+        let inner = agentstategraph_policy::Guarded::from_json(
+            &self.repo,
+            &py_json(py, options)?,
+            Some(agentstategraph_policy_cedar::registry()),
+        )
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(GuardedRepository { inner })
+    }
+}
+
 /// Python module definition.
 #[pymodule]
 fn agentstategraph_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<AgentStateGraph>()?;
     m.add_class::<ScopedRepository>()?;
+    m.add_class::<GuardedRepository>()?;
     m.add("ScopedCallError", m.py().get_type::<ScopedCallError>())?;
     m.add_class::<TaskStore>()?;
     m.add_class::<PolicyStore>()?;

@@ -49,7 +49,7 @@ links without a local Rust build.
 
 ## Scoped handles
 
-One caller's handle on a repository (DESIGN.md Plan F t-012). It works in the context's namespace and stamps the context's agent, principal, delegation and device on every commit. `call` runs any operation of the shared set (`ScopedOperations()`); `get`, `set` and `delete` are typed shortcuts. Handles allow every operation, as a plain repository's do: one can read another namespace's commit by id.
+One caller's handle on a repository (DESIGN.md Plan F t-012). It works in the context's namespace and stamps the context's agent, principal, delegation and device on every commit. `call` runs any operation of the shared set (`ScopedOperations()`); `get`, `set` and `delete` are typed shortcuts. A plain repository's handles allow every operation, so one can read another namespace's commit by id; a guarded repository's are checked (below).
 
 ```go
 team, err := asg.Scoped(agentstategraph.CallContext{AgentID: "agent/planner", Principal: "human/ana", Namespace: "team-a"})
@@ -57,6 +57,19 @@ defer team.Close()
 team.Call("init", nil)
 team.Set("/plan", map[string]any{"steps": 3}, "draft the plan")
 // A failure is a *ScopedError with a stable Code.
+```
+
+### Checked handles
+
+`asg.Guarded(opts)` opens a guarded repository whose handles are checked (DESIGN.md Plan F, "checked handles in the bindings"). Under the `own_namespace` authorizer a handle reads another namespace's commits as not found. Under `policy` every call is judged by the store's ratified policies, Cedar included, and a call no policy decides is refused with code `denied` (unless `allow_unmatched`). With `audit`, every decision and outcome is held until the host drains it; an unknown option is refused.
+
+```go
+guarded, err := asg.Guarded(agentstategraph.GuardOptions{Authorizer: agentstategraph.AuthorizePolicy, Audit: true})
+defer guarded.Close()
+alice, err := guarded.Scoped(agentstategraph.CallContext{AgentID: "agent/alice", Namespace: "team-a", Groups: []string{"team-a"}})
+defer alice.Close()
+alice.Set("/plan", map[string]any{"steps": 3}, "draft the plan") // if refused: a *ScopedError with Code "denied"
+drained, err := guarded.AuditDrain() // drained.Events, drained.Dropped
 ```
 
 ## Signing note

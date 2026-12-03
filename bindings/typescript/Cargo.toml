@@ -19,6 +19,8 @@ agentstategraph-migrate = { workspace = true }
 agentstategraph-storage = { workspace = true, features = ["sqlite"] }
 agentstategraph-tasks = { workspace = true }
 agentstategraph-policy = { workspace = true }
+# In-process Cedar for guarded repositories' policy authorizers.
+agentstategraph-policy-cedar = { workspace = true }
 agentstategraph-policy-sign = { workspace = true }
 agentstategraph-taint = { workspace = true }
 ed25519-dalek = "2"

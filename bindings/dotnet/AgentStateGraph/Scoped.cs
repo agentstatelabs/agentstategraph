@@ -46,8 +46,10 @@ public sealed class ScopedCallException : Exception
 /// <summary>
 /// One caller's handle on a repository (DESIGN.md Plan F t-012). It works in
 /// the context's namespace and stamps the context's agent, principal,
-/// delegation and device on every commit. It allows every operation, as a
-/// plain repository's handles do. <see cref="Call"/> runs any operation of
+/// delegation and device on every commit. One from
+/// <see cref="Repository.Scoped"/> allows every operation, as a plain
+/// repository's handles do; one from <see cref="GuardedRepository.Scoped"/>
+/// is checked. <see cref="Call"/> runs any operation of
 /// the shared set (<see cref="Operations"/>); <see cref="Get"/>,
 /// <see cref="Set"/> and <see cref="Delete"/> are typed shortcuts.
 /// </summary>
@@ -57,7 +59,7 @@ public sealed class ScopedRepository : IDisposable
     /// Requests and contexts go out with snake_case property names, and
     /// dictionaries (attributes, request maps) with their keys as given.
     /// </summary>
-    private static readonly JsonSerializerOptions WireOptions = new()
+    internal static readonly JsonSerializerOptions WireOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
@@ -84,6 +86,37 @@ public sealed class ScopedRepository : IDisposable
         return new ScopedRepository(new SafeScopedHandle(raw));
     }
 
+    internal static ScopedRepository OpenGuarded(SafeGuardedHandle guarded, CallContext context)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        var json = JsonSerializer.Serialize(context, WireOptions);
+        var raw = NativeMethods.agentstategraph_guarded_scoped(
+            guarded.DangerousGetHandle(), json, out var error);
+        if (raw == IntPtr.Zero)
+        {
+            var message = Strings.ConsumeUtf8(error) ?? "scoped handle refused";
+            throw new AgentStateGraphException("guarded_scoped", message);
+        }
+        return new ScopedRepository(new SafeScopedHandle(raw));
+    }
+
+    /// <summary>
+    /// The result of a <c>{"ok": ...}</c> reply, or its
+    /// <c>{"error", "code"}</c> thrown as a <see cref="ScopedCallException"/>.
+    /// </summary>
+    internal static JsonElement Result(string raw)
+    {
+        using var reply = JsonDocument.Parse(raw);
+        var root = reply.RootElement;
+        if (root.TryGetProperty("ok", out var ok))
+        {
+            return ok.Clone();
+        }
+        var code = root.TryGetProperty("code", out var c) ? c.GetString() ?? "" : "";
+        var message = root.TryGetProperty("error", out var e) ? e.GetString() ?? "" : raw;
+        throw new ScopedCallException(code, message);
+    }
+
     /// <summary>The operations <see cref="Call"/> takes.</summary>
     public static IReadOnlyList<string> Operations()
     {
@@ -106,15 +139,7 @@ public sealed class ScopedRepository : IDisposable
         var raw = Strings.ConsumeUtf8(
             NativeMethods.agentstategraph_scoped_call(_handle.DangerousGetHandle(), operation, body))
             ?? throw new AgentStateGraphException(operation, "native FFI returned null");
-        using var reply = JsonDocument.Parse(raw);
-        var root = reply.RootElement;
-        if (root.TryGetProperty("ok", out var ok))
-        {
-            return ok.Clone();
-        }
-        var code = root.TryGetProperty("code", out var c) ? c.GetString() ?? "" : "";
-        var message = root.TryGetProperty("error", out var e) ? e.GetString() ?? "" : raw;
-        throw new ScopedCallException(code, message);
+        return Result(raw);
     }
 
     /// <summary>The JSON value at <paramref name="path"/> on <paramref name="refName"/>.</summary>

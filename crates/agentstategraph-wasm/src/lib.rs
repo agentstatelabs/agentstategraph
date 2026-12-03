@@ -177,6 +177,25 @@ impl WasmAgentStateGraph {
         Ok(WasmScopedRepository { handle })
     }
 
+    /// A guarded repository over this repository's storage, whose handles
+    /// are checked (DESIGN.md Plan F, "checked handles in the bindings").
+    /// `options_json` is a JSON object with `authorizer` (`own_namespace`
+    /// or `policy`) and optionally `policy_ref`, `policy_prefix`, `tenant`,
+    /// `allow_unmatched`, `audit`, `audit_capacity` and `audit_mode`. Cedar
+    /// policies are evaluated in process. Throws on an unknown or
+    /// ill-matched option.
+    pub fn guarded(&self, options_json: &str) -> Result<WasmGuardedRepository, JsValue> {
+        let options: serde_json::Value = serde_json::from_str(options_json)
+            .map_err(|e| JsValue::from_str(&format!("JSON error: {}", e)))?;
+        let inner = agentstategraph_policy::Guarded::from_json(
+            &self.repo,
+            &options,
+            Some(agentstategraph_policy_cedar::registry()),
+        )
+        .map_err(|e| JsValue::from_str(&format!("{}", e)))?;
+        Ok(WasmGuardedRepository { inner })
+    }
+
     /// Load objects from IndexedDB dump. Call on startup.
     /// Pass a JSON string: [["hex_id", "json"], ...]
     pub fn load_objects(&self, json_pairs: &str) -> Result<(), JsValue> {
@@ -1956,5 +1975,48 @@ impl WasmScopedRepository {
             }),
         )?;
         Ok(written["commit"].as_str().unwrap_or_default().to_string())
+    }
+}
+
+/// A guarded repository (DESIGN.md Plan F, "checked handles in the
+/// bindings"), from `WasmAgentStateGraph.guarded`: the handles it makes are
+/// checked by its authorizer and, with `audit`, recorded. An
+/// `own_namespace` handle reads another namespace's commits as not found; a
+/// `policy` handle is judged by the store's ratified policies.
+#[wasm_bindgen]
+pub struct WasmGuardedRepository {
+    inner: agentstategraph_policy::Guarded,
+}
+
+#[wasm_bindgen]
+impl WasmGuardedRepository {
+    /// A checked handle for the caller `context_json` describes, as
+    /// `WasmAgentStateGraph.scoped` takes it. A refused call throws a string
+    /// that starts with `denied: `.
+    pub fn scoped(&self, context_json: &str) -> Result<WasmScopedRepository, JsValue> {
+        let context: serde_json::Value = serde_json::from_str(context_json)
+            .map_err(|e| JsValue::from_str(&format!("JSON error: {}", e)))?;
+        let handle = self
+            .inner
+            .scoped_json(&context)
+            .map_err(|e| JsValue::from_str(&format!("{}", e)))?;
+        Ok(WasmScopedRepository { handle })
+    }
+
+    /// Take the audit events recorded since the last drain, as JSON
+    /// `{"events": [...], "dropped": n}`, oldest first. Throws a string that
+    /// starts with its code when opened without `audit`.
+    pub fn audit_drain(&self) -> Result<String, JsValue> {
+        let drained = self
+            .inner
+            .audit_drain()
+            .map_err(|e| JsValue::from_str(&format!("{}: {}", e.code(), e)))?;
+        Ok(serde_json::to_string(&drained).unwrap_or_default())
+    }
+
+    /// The authorizer its options named.
+    #[wasm_bindgen(getter)]
+    pub fn authorizer(&self) -> String {
+        self.inner.authorizer().to_string()
     }
 }

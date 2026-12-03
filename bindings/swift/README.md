@@ -120,13 +120,24 @@ try tasks.closePlan("launch", summary: "Release cut")
 
 ## Scoped handles
 
-One caller's handle on a repository (DESIGN.md Plan F t-012). It works in the context's namespace and stamps the context's agent, principal, delegation and device on every commit. `call` runs any operation of the shared set (`ScopedRepository.operations()`); `get`, `set` and `delete` are typed shortcuts. Handles allow every operation, as a plain repository's do: one can read another namespace's commit by id.
+One caller's handle on a repository (DESIGN.md Plan F t-012). It works in the context's namespace and stamps the context's agent, principal, delegation and device on every commit. `call` runs any operation of the shared set (`ScopedRepository.operations()`); `get`, `set` and `delete` are typed shortcuts. A plain repository's handles allow every operation, so one can read another namespace's commit by id; a guarded repository's are checked (below).
 
 ```swift
 let team = try asg.scoped(context: CallContext(agentId: "agent/planner", principal: "human/ana", namespace: "team-a"))
 _ = try team.call("init")
 try team.set("/plan", value: ["steps": 3], description: "draft the plan")
 // A failure throws ScopedCallError with a stable code.
+```
+
+### Checked handles
+
+`asg.guarded(_:)` opens a guarded repository whose handles are checked (DESIGN.md Plan F, "checked handles in the bindings"). Under the `own_namespace` authorizer a handle reads another namespace's commits as not found. Under `policy` every call is judged by the store's ratified policies, Cedar included, and a call no policy decides is refused with code `denied` (unless `allow_unmatched`). With `audit`, every decision and outcome is held until the host drains it; an unknown option is refused.
+
+```swift
+let guarded = try asg.guarded(GuardOptions(authorizer: .policy, audit: true))
+let alice = try guarded.scoped(context: CallContext(agentId: "agent/alice", namespace: "team-a", groups: ["team-a"]))
+try alice.set("/plan", value: ["steps": 3], description: "draft the plan") // if refused: ScopedCallError(code: "denied")
+let drained = try guarded.auditDrain() // drained.events, drained.dropped
 ```
 
 ## Memory & threading

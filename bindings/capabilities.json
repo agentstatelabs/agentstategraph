@@ -18,7 +18,8 @@
     "explorer",
     "schema_registration",
     "sync",
-    "scoped_handles"
+    "scoped_handles",
+    "checked_handles"
   ],
   "advanced_abi_operations": [
     "head",
@@ -71,56 +72,56 @@
     "rust": {
       "source": "crates/agentstategraph",
       "tier": "reference",
-      "full": ["repository_base", "tasks", "policy", "taint", "migration", "speculation", "commit_query", "sessions", "epochs", "namespaces", "cas_writes", "merge_safety", "explorer", "sync", "scoped_handles"],
+      "full": ["repository_base", "tasks", "policy", "taint", "migration", "speculation", "commit_query", "sessions", "epochs", "namespaces", "cas_writes", "merge_safety", "explorer", "sync", "scoped_handles", "checked_handles"],
       "partial": ["schema_registration"],
       "unavailable": []
     },
     "c": {
       "source": "crates/agentstategraph-ffi",
       "tier": "native-contract",
-      "full": ["repository_base", "tasks", "policy", "taint", "migration", "speculation", "commit_query", "sessions", "epochs", "namespaces", "cas_writes", "merge_safety", "explorer", "sync", "scoped_handles"],
+      "full": ["repository_base", "tasks", "policy", "taint", "migration", "speculation", "commit_query", "sessions", "epochs", "namespaces", "cas_writes", "merge_safety", "explorer", "sync", "scoped_handles", "checked_handles"],
       "partial": [],
       "unavailable": ["schema_registration"]
     },
     "swift": {
       "source": "bindings/swift",
       "tier": "release-required",
-      "full": ["repository_base", "tasks", "policy", "taint", "migration", "speculation", "commit_query", "sessions", "epochs", "namespaces", "cas_writes", "merge_safety", "explorer", "sync", "scoped_handles"],
+      "full": ["repository_base", "tasks", "policy", "taint", "migration", "speculation", "commit_query", "sessions", "epochs", "namespaces", "cas_writes", "merge_safety", "explorer", "sync", "scoped_handles", "checked_handles"],
       "partial": [],
       "unavailable": ["schema_registration"]
     },
     "python": {
       "source": "bindings/python",
       "tier": "tracked",
-      "full": ["repository_base", "tasks", "policy", "taint", "migration", "speculation", "commit_query", "sessions", "epochs", "sync", "scoped_handles"],
+      "full": ["repository_base", "tasks", "policy", "taint", "migration", "speculation", "commit_query", "sessions", "epochs", "sync", "scoped_handles", "checked_handles"],
       "partial": [],
       "unavailable": ["namespaces", "cas_writes", "merge_safety", "explorer", "schema_registration"]
     },
     "typescript": {
       "source": "bindings/typescript",
       "tier": "tracked",
-      "full": ["repository_base", "tasks", "policy", "taint", "migration", "speculation", "commit_query", "sessions", "epochs", "sync", "scoped_handles"],
+      "full": ["repository_base", "tasks", "policy", "taint", "migration", "speculation", "commit_query", "sessions", "epochs", "sync", "scoped_handles", "checked_handles"],
       "partial": [],
       "unavailable": ["namespaces", "cas_writes", "merge_safety", "explorer", "schema_registration"]
     },
     "wasm": {
       "source": "crates/agentstategraph-wasm",
       "tier": "tracked",
-      "full": ["repository_base", "tasks", "policy", "taint", "migration", "speculation", "sessions", "epochs", "scoped_handles"],
+      "full": ["repository_base", "tasks", "policy", "taint", "migration", "speculation", "sessions", "epochs", "scoped_handles", "checked_handles"],
       "partial": [],
       "unavailable": ["commit_query", "namespaces", "cas_writes", "merge_safety", "explorer", "schema_registration", "sync"]
     },
     "go": {
       "source": "bindings/go",
       "tier": "tracked",
-      "full": ["repository_base", "tasks", "policy", "taint", "migration", "scoped_handles"],
+      "full": ["repository_base", "tasks", "policy", "taint", "migration", "scoped_handles", "checked_handles"],
       "partial": [],
       "unavailable": ["speculation", "commit_query", "sessions", "epochs", "namespaces", "cas_writes", "merge_safety", "explorer", "schema_registration", "sync"]
     },
     "dotnet": {
       "source": "bindings/dotnet",
       "tier": "tracked",
-      "full": ["repository_base", "tasks", "policy", "taint", "scoped_handles"],
+      "full": ["repository_base", "tasks", "policy", "taint", "scoped_handles", "checked_handles"],
       "partial": ["migration"],
       "unavailable": ["speculation", "commit_query", "sessions", "epochs", "namespaces", "cas_writes", "merge_safety", "explorer", "schema_registration", "sync"]
     }

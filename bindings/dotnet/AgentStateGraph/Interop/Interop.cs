@@ -48,6 +48,26 @@ internal static partial class NativeMethods
     [DllImport(Lib)]
     internal static extern void agentstategraph_scoped_free(IntPtr handle);
 
+    /* Guarded repositories: checked scoped handles */
+
+    [DllImport(Lib)]
+    internal static extern IntPtr agentstategraph_guarded(
+        IntPtr repo,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string optionsJson,
+        out IntPtr errorOut);
+
+    [DllImport(Lib)]
+    internal static extern IntPtr agentstategraph_guarded_scoped(
+        IntPtr guarded,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string contextJson,
+        out IntPtr errorOut);
+
+    [DllImport(Lib)]
+    internal static extern IntPtr agentstategraph_guarded_audit_drain(IntPtr guarded);
+
+    [DllImport(Lib)]
+    internal static extern void agentstategraph_guarded_free(IntPtr guarded);
+
     [DllImport(Lib)]
     internal static extern IntPtr agentstategraph_get(
         IntPtr repo,

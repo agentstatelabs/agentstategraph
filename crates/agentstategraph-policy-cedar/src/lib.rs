@@ -72,7 +72,7 @@ use std::time::Duration;
 
 use agentstategraph::CallContext;
 use agentstategraph_policy::external::{
-    DEFAULT_TIMEOUT, ExternalError, ExternalEvaluator, wait_with_timeout,
+    DEFAULT_TIMEOUT, ExternalError, ExternalEvaluator, ExternalEvaluatorRegistry, wait_with_timeout,
 };
 use agentstategraph_policy::selector::Situation;
 use agentstategraph_policy::types::{Decision, EvaluatorSource};
@@ -84,6 +84,18 @@ use cedar_policy::{
 /// How many parsed policy sets are kept. Past this, they're all dropped
 /// and parsed again as they're used.
 const KEPT_POLICY_SETS: usize = 256;
+
+/// A registry with in-process Cedar ([`CedarEvaluator::new`]) registered,
+/// for [`PolicyStore::with_external_evaluators`] or a binding's
+/// [`Guarded::from_json`].
+///
+/// [`PolicyStore::with_external_evaluators`]: agentstategraph_policy::PolicyStore::with_external_evaluators
+/// [`Guarded::from_json`]: agentstategraph_policy::Guarded::from_json
+pub fn registry() -> Arc<ExternalEvaluatorRegistry> {
+    let mut registry = ExternalEvaluatorRegistry::new();
+    registry.register(Arc::new(CedarEvaluator::new()));
+    Arc::new(registry)
+}
 
 /// Evaluates Cedar policies. See the [crate docs](crate).
 pub struct CedarEvaluator {

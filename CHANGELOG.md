@@ -7,7 +7,18 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Added
+- **Checked handles in the C ABI and every binding** (DESIGN.md Plan F, "checked handles in the bindings"). Since 1.9.0 a binding's handles were plain, so a handle bound to one namespace could read another namespace's commit by id. A host now opens a guarded repository and makes checked handles from it.
+  - **Two authorizers.** `own_namespace` refuses only reading across: another namespace's commit by id or prefix reads as not found, as through the HTTP server. `policy` judges every call by the store's ratified policies, with Cedar evaluated in process, and refuses a call no policy decides unless `allow_unmatched` is set. `policy_ref`, `policy_prefix` (`/policies` or a path inside it, where handles can't write) and `tenant` choose the policies.
+  - **Audit, drained by the host.** With `audit`, every decision and outcome is held in memory until the host drains it as `{"events": [...], "dropped": n}`. When `audit_capacity` events (default 10,000) are waiting, an allowed operation fails with `audit_failed`, or under `audit_mode: "best_effort"` runs and is counted as dropped. Refusals and outcomes get twice the room.
+  - **Strict options.** An unknown option, or one that doesn't go with the authorizer, is refused, so a typo can't weaken the checks.
+  - **C ABI:** `agentstategraph_guarded(repo, options_json, error_out)`, `agentstategraph_guarded_scoped(guarded, context_json, error_out)` (an ordinary scoped handle), `agentstategraph_guarded_audit_drain` and `agentstategraph_guarded_free`, in both shipped headers.
+  - **Bindings:** `guarded(options)` gives a guarded repository with `scoped(context)` and an audit drain, in Python (`GuardedRepository.audit_drain()`), TypeScript (`GuardedRepository.auditDrain()`), Go (`Guarded`, `GuardOptions`, typed `AuditDrain`), Swift (`GuardedRepository`, `GuardOptions`, typed `AuditDrain`), .NET (`GuardedRepository`, `GuardOptions`, typed `AuditDrain`) and WASM (`WasmGuardedRepository.audit_drain()`).
+  - **Rust:** `agentstategraph_policy::Guarded` opens one from the same JSON options; `agentstategraph_policy_cedar::registry()` gives a registry with Cedar in it. `OwnNamespaceOnly` moved from the MCP server to the core, and `MemoryAuditSink::bounded(capacity)`, `drain`, `drain_counting` and `dropped` are new. `ops::audit_event_json` and `ops::audit_drain_json` give the events' JSON.
+  - `bindings/capabilities.json` gains `checked_handles`, full in every binding, and the release check requires the four new symbols in both headers.
+
 ### Fixed
+- **Go: a scoped call answering `null` was taken for a failure.** `Scoped.Call("commit.get", ...)` for a commit the handle can't see, and any other operation whose result is `null`, returned an error with no code. It now returns `null`.
 - **CI runs the WASM binding's wasm32 tests,** under Node, on GitLab and GitHub. Nothing ran them before, and three had stopped compiling: `parity.rs` and `policy.rs` built their repository on `SqliteStorage`, which wasm32 doesn't have, and `taint.rs` and `policy.rs` still called `set` and `SessionManager::create` with their old arguments. They now use the binding's own `IndexedDbStorage`, in memory until the JS bridge drains it, and the current signatures; all 33 pass. `.ci/wasm-test.sh` runs them with a wasm-bindgen test runner pinned, with its checksum, to Cargo.lock's wasm-bindgen version, and fails with what to update when the lockfile moves.
 
 ## [v1.9.0] — 2026-12-01

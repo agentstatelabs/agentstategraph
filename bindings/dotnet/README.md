@@ -85,13 +85,24 @@ using var repo = Repository.OpenInMemory();
 
 ## Scoped handles
 
-One caller's handle on a repository (DESIGN.md Plan F t-012). It works in the context's namespace and stamps the context's agent, principal, delegation and device on every commit. `call` runs any operation of the shared set (`ScopedRepository.Operations()`); `get`, `set` and `delete` are typed shortcuts. Handles allow every operation, as a plain repository's do: one can read another namespace's commit by id.
+One caller's handle on a repository (DESIGN.md Plan F t-012). It works in the context's namespace and stamps the context's agent, principal, delegation and device on every commit. `call` runs any operation of the shared set (`ScopedRepository.Operations()`); `get`, `set` and `delete` are typed shortcuts. A plain repository's handles allow every operation, so one can read another namespace's commit by id; a guarded repository's are checked (below).
 
 ```csharp
 using var team = repo.Scoped(new CallContext("agent/planner") { Principal = "human/ana", Namespace = "team-a" });
 team.Call("init");
 team.Set("/plan", new Dictionary<string, object> { ["steps"] = 3 }, "draft the plan");
 // A failure throws ScopedCallException with a stable Code.
+```
+
+### Checked handles
+
+`repo.Guarded(options)` opens a guarded repository whose handles are checked (DESIGN.md Plan F, "checked handles in the bindings"). Under the `own_namespace` authorizer a handle reads another namespace's commits as not found. Under `policy` every call is judged by the store's ratified policies, Cedar included, and a call no policy decides is refused with code `denied` (unless `allow_unmatched`). With `audit`, every decision and outcome is held until the host drains it; an unknown option is refused.
+
+```csharp
+using var guarded = repo.Guarded(new GuardOptions(GuardAuthorizer.Policy) { Audit = true });
+using var alice = guarded.Scoped(new CallContext("agent/alice") { Namespace = "team-a", Groups = new[] { "team-a" } });
+alice.Set("/plan", new Dictionary<string, object> { ["steps"] = 3 }, "draft the plan"); // if refused: ScopedCallException, Code "denied"
+var drained = guarded.AuditDrain(); // drained.Events, drained.Dropped
 ```
 
 ## Native library loading

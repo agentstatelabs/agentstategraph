@@ -44,7 +44,7 @@ pub use agentstategraph_storage::CommitTrace;
 pub use async_repo::{AsyncRepository, AsyncScopedRepo};
 pub use authz::{
     Action, AllowAll, AuditError, AuditEvent, AuditMode, AuditOutcome, AuditSink, Authorizer,
-    Decision, DenyAll, GuardedRepository, MemoryAuditSink, NoAudit, Target,
+    Decision, DenyAll, GuardedRepository, MemoryAuditSink, NoAudit, OwnNamespaceOnly, Target,
 };
 pub use context::CallContext;
 pub use control_repo::ControlReport;

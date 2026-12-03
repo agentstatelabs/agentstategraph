@@ -135,3 +135,32 @@ internal sealed class SafeScopedHandle : SafeHandle
         return true;
     }
 }
+
+/// <summary>
+/// <see cref="SafeHandle"/> wrapper for an <c>SgGuarded</c> opaque pointer.
+/// Freed via <c>agentstategraph_guarded_free</c> on collection / disposal.
+/// </summary>
+internal sealed class SafeGuardedHandle : SafeHandle
+{
+    public SafeGuardedHandle()
+        : base(IntPtr.Zero, ownsHandle: true)
+    {
+    }
+
+    public SafeGuardedHandle(IntPtr raw)
+        : base(IntPtr.Zero, ownsHandle: true)
+    {
+        SetHandle(raw);
+    }
+
+    public override bool IsInvalid => handle == IntPtr.Zero;
+
+    protected override bool ReleaseHandle()
+    {
+        if (handle != IntPtr.Zero)
+        {
+            NativeMethods.agentstategraph_guarded_free(handle);
+        }
+        return true;
+    }
+}

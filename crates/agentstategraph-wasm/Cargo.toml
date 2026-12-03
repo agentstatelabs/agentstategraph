@@ -22,6 +22,8 @@ agentstategraph-storage = { workspace = true, default-features = false, features
 agentstategraph-tasks = { workspace = true }
 agentstategraph-taint = { workspace = true }
 agentstategraph-policy = { workspace = true }
+# In-process Cedar for guarded repositories' policy authorizers.
+agentstategraph-policy-cedar = { workspace = true }
 agentstategraph-policy-sign = { workspace = true }
 agentstategraph-migrate = { workspace = true }
 hex = "0.4"

@@ -49,6 +49,18 @@ Scoped handles (DESIGN.md Plan F t-012) use four more:
   answers `{"ok": ...}` or `{"error": ..., "code": ...}`;
 - `agentstategraph_scoped_operations` and `agentstategraph_scoped_free`.
 
+Checked handles (DESIGN.md Plan F, "checked handles in the bindings") use four
+more:
+
+- `agentstategraph_guarded`, which opens a guarded repository from JSON
+  options and reports refused options through `error_out`;
+- `agentstategraph_guarded_scoped`, which makes a checked handle, an ordinary
+  `SgScoped` that `agentstategraph_scoped_call` and `agentstategraph_scoped_free`
+  take;
+- `agentstategraph_guarded_audit_drain`, which answers `{"ok": {"events": [...],
+  "dropped": n}}`, or an error when the repository records no audit;
+- `agentstategraph_guarded_free`.
+
 The operation set is `agentstategraph::ops` in the core crate, so the C ABI and
 the direct Rust bindings run the same code. Every binding exposes it as
 `scoped(context)` with a generic `call` plus typed `get`, `set` and `delete`. Go and .NET can adopt the same
