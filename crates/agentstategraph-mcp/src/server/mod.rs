@@ -777,6 +777,9 @@ pub struct PolicyEvaluateChangeParams {
 pub struct PolicyEvaluateChangeWithTaintsParams {
     #[serde(default = "default_ref")]
     pub r#ref: String,
+    /// Full `ChangeProposal` JSON — POLICY_V1.md §22.2.2.
+    // Without a description this field's schema is the bare `true`, which
+    // Claude Code refuses, and then it loads none of the server's tools.
     pub proposal: serde_json::Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant_filter: Option<String>,

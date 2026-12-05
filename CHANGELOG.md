@@ -14,6 +14,9 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   - `initialize` reports rmcp's version, now 3.12.1, as `serverInfo.version`.
   - An MCP request span without the client's trace starts a trace of its own, rather than joining one long trace for the whole stdio session.
 
+### Fixed
+- **Claude Code loads the MCP server's tools.** `agentstategraph_policy_evaluate_change_with_taints` declared its `proposal` argument with the bare JSON Schema `true`, which Claude Code refuses (2.1.231 was tried), so it loaded none of the server's tools: `claude mcp list` said `tools fetch failed`. The argument now has a description, as `agentstategraph_policy_evaluate_change`'s already did, and a test checks that every tool's properties are schema objects.
+
 ## [v1.10.0] — 2026-12-03
 
 Checked handles reach the C ABI and every binding. A host opens a guarded repository from JSON options, and the handles it makes are checked by an authorizer. `own_namespace` keeps a handle to its own namespace's commits. `policy` judges every call by the store's ratified policies, with Cedar in process. No handle can delete the ref the policies are read from, or create a branch by its name. A bounded audit buffer holds every decision and outcome until the host drains it. CI now runs the WASM binding's wasm32 tests. Storage is unchanged: SQLite stays at schema 4 and Postgres at 11.

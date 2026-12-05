@@ -1,5 +1,6 @@
-//! What a client sees around a tool call: arguments that don't fit the
-//! tool's input schema answer an error result.
+//! What a client sees of the tools before and around a call: every tool's
+//! input schema is one Claude Code accepts, and arguments that don't fit it
+//! answer an error result.
 //!
 //! Apart from `mcp_tool_errors.rs` on purpose: its span assertions use a
 //! thread-local subscriber, and a test running beside it without one would
@@ -65,6 +66,40 @@ async fn bad_arguments_are_error_results() {
         text(&result).starts_with("failed to deserialize parameters: missing field `path`"),
         "{}",
         text(&result)
+    );
+    client.cancel().await.unwrap();
+    server.await.unwrap();
+}
+
+/// Every property in every tool's input schema is a schema object. For an
+/// undocumented `serde_json::Value` field schemars writes the bare `true`,
+/// which is valid JSON Schema, but Claude Code refuses it and then loads none
+/// of the server's tools.
+#[tokio::test(flavor = "current_thread")]
+async fn tool_properties_have_object_schemas() {
+    let repo = Arc::new(Repository::new(Box::new(
+        SqliteStorage::in_memory().unwrap(),
+    )));
+    repo.init().unwrap();
+    let (client, server) = connect(repo).await;
+
+    let tools = client.list_all_tools().await.unwrap();
+    assert!(!tools.is_empty());
+    let bare: Vec<String> = tools
+        .iter()
+        .flat_map(|tool| {
+            tool.input_schema
+                .get("properties")
+                .and_then(|properties| properties.as_object())
+                .into_iter()
+                .flatten()
+                .filter(|(_, schema)| !schema.is_object())
+                .map(move |(name, _)| format!("{}.{name}", tool.name))
+        })
+        .collect();
+    assert!(
+        bare.is_empty(),
+        "properties without a schema object: {bare:?}"
     );
     client.cancel().await.unwrap();
     server.await.unwrap();
