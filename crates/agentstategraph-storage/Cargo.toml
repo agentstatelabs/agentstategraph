@@ -41,7 +41,7 @@ chrono = { workspace = true }
 rusqlite = { workspace = true, optional = true }
 tokio-postgres = { version = "0.7", features = ["with-serde_json-1", "with-chrono-0_4"], optional = true }
 deadpool-postgres = { version = "0.14", optional = true }
-oxtel-sql = { version = "0.3", optional = true }
+oxtel-sql = { version = "0.4", optional = true }
 # SQLite's single connection, recorded as a pool of one.
 metrics = { version = "0.24", optional = true }
 tokio = { version = "1", features = ["rt", "rt-multi-thread"], optional = true }
@@ -52,7 +52,7 @@ webpki-roots = { version = "1", optional = true }
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 # tests/telemetry.rs records the backends' spans and metrics in memory.
-oxtel-sdk = "0.3"
+oxtel-sdk = "0.4"
 metrics = "0.24"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }

@@ -7,6 +7,13 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Changed
+- **The MCP server is on rmcp 3 and oxtel 0.4.** `agentstategraph-mcp` moves from rmcp 1 to rmcp 3 (3.12 in the lockfile) and from oxtel 0.3 to 0.4, together, since oxtel-rmcp 0.4 wraps rmcp 3's own types. The core crates' `oxtel-sdk` dev-dependency and `agentstategraph-storage`'s optional `oxtel-sql` move to 0.4 too, so the storage crate's `oxtel_sql` re-export is oxtel-sql 0.4. The same 83 tools answer the same results. What rmcp 3 and oxtel 0.4 change, as a client sees it:
+  - Tool arguments that don't fit the input schema, such as a missing required field, answer an error result (`isError`) with the same text, `failed to deserialize parameters: …`, rather than a JSON-RPC `-32602` error, as MCP 2025-11-25 asks, so the model can read it and retry. An unknown tool is still `-32602`.
+  - Each tool's `inputSchema` no longer carries a top-level `title`, which was the Rust type's name, such as `SetParams`. Names, descriptions and properties are unchanged.
+  - `initialize` reports rmcp's version, now 3.12.1, as `serverInfo.version`.
+  - An MCP request span without the client's trace starts a trace of its own, rather than joining one long trace for the whole stdio session.
+
 ## [v1.10.0] — 2026-12-03
 
 Checked handles reach the C ABI and every binding. A host opens a guarded repository from JSON options, and the handles it makes are checked by an authorizer. `own_namespace` keeps a handle to its own namespace's commits. `policy` judges every call by the store's ratified policies, with Cedar in process. No handle can delete the ref the policies are read from, or create a branch by its name. A bounded audit buffer holds every decision and outcome until the host drains it. CI now runs the WASM binding's wasm32 tests. Storage is unchanged: SQLite stays at schema 4 and Postgres at 11.

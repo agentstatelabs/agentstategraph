@@ -29,5 +29,5 @@ metrics = "0.24"
 # features.
 agentstategraph-storage = { workspace = true, default-features = false, features = ["memory"] }
 # tests/telemetry.rs records evaluations' spans and metrics in memory.
-oxtel-sdk = "0.3"
+oxtel-sdk = "0.4"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
