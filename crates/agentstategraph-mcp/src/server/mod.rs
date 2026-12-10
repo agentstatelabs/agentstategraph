@@ -777,6 +777,9 @@ pub struct PolicyEvaluateChangeParams {
 pub struct PolicyEvaluateChangeWithTaintsParams {
     #[serde(default = "default_ref")]
     pub r#ref: String,
+    /// Full `ChangeProposal` JSON — POLICY_V1.md §22.2.2.
+    // Without a description this field's schema is the bare `true`, which
+    // Claude Code refuses, and then it loads none of the server's tools.
     pub proposal: serde_json::Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant_filter: Option<String>,
@@ -2788,18 +2791,22 @@ impl ServerHandler for AgentStateGraphServer {
         &self,
         request: rmcp::model::CallToolRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
-    ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+    ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
         let call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-        let mut result = self.tool_router.call(call).await?;
-        let text = result
-            .content
-            .first()
-            .and_then(|content| content.as_text())
-            .map(|text| text.text.as_str());
-        if text.is_some_and(reports_error) {
-            result.is_error = Some(true);
+        let mut response = self.tool_router.call(call).await?;
+        // The tools all complete at once; rmcp 3's other answers (input
+        // required, a task) pass through untouched.
+        if let rmcp::model::CallToolResponse::Complete(result) = &mut response {
+            let text = result
+                .content
+                .first()
+                .and_then(|content| content.as_text())
+                .map(|text| text.text.as_str());
+            if text.is_some_and(reports_error) {
+                result.is_error = Some(true);
+            }
         }
-        Ok(result)
+        Ok(response)
     }
 }
 

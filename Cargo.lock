@@ -1032,35 +1032,12 @@ dependencies = [
 
 [[package]]
 name = "darling"
-version = "0.23.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "25ae13da2f202d56bd7f91c25fba009e7717a1e4a1cc98a76d844b65ae912e9d"
-dependencies = [
- "darling_core 0.23.0",
- "darling_macro 0.23.0",
-]
-
-[[package]]
-name = "darling"
 version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed17f5901b6630b993ca003def43f2f8ef4014fc13b047b57aad617ff32bc2ec"
 dependencies = [
- "darling_core 0.24.1",
- "darling_macro 0.24.1",
-]
-
-[[package]]
-name = "darling_core"
-version = "0.23.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9865a50f7c335f53564bb694ef660825eb8610e0a53d3e11bf1b0d3df31e03b0"
-dependencies = [
- "ident_case",
- "proc-macro2",
- "quote",
- "strsim",
- "syn 2.0.117",
+ "darling_core",
+ "darling_macro",
 ]
 
 [[package]]
@@ -1078,22 +1055,11 @@ dependencies = [
 
 [[package]]
 name = "darling_macro"
-version = "0.23.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac3984ec7bd6cfa798e62b4a642426a5be0e68f9401cfc2a01e3fa9ea2fcdb8d"
-dependencies = [
- "darling_core 0.23.0",
- "quote",
- "syn 2.0.117",
-]
-
-[[package]]
-name = "darling_macro"
 version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2ac7135c3ef02b2f7833bbeb1be5ba7f966dcde8a87c6b87f65a778d71a02785"
 dependencies = [
- "darling_core 0.24.1",
+ "darling_core",
  "quote",
  "syn 3.0.10",
 ]
@@ -2720,9 +2686,9 @@ checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 
 [[package]]
 name = "oxtel"
-version = "0.3.1"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "138346a8ba39c08bcba33b01e6122f9ffcb0083565673a7cb5f44454707b31bd"
+checksum = "632892e1d6c99c96dfd3be755d753f475bcc75d437222240628d33694fac0e49"
 dependencies = [
  "metrics",
  "oxtel-config",
@@ -2737,18 +2703,18 @@ dependencies = [
 
 [[package]]
 name = "oxtel-config"
-version = "0.3.1"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d311fbaeeee873a1cd6341a294cfd2114284298aa9615f439b58830a258865e5"
+checksum = "51618d7875bb66b8c5eefa26bedeb280c2a1f9415363f139c6792b054622b4a3"
 dependencies = [
  "yaml-rust2",
 ]
 
 [[package]]
 name = "oxtel-otlp"
-version = "0.3.1"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f41addbc5ba2fe58c972368d8d5b69242e668d8fbee6801d203d4dcee09154e"
+checksum = "566b5133af0374b78921191a4231d04336f3a746d6003b208d92adfc5ad12d2e"
 dependencies = [
  "fastrand",
  "flate2",
@@ -2759,18 +2725,18 @@ dependencies = [
 
 [[package]]
 name = "oxtel-prometheus"
-version = "0.3.1"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e4cc07159a3f47fef7fc15fc82e73ca5eb01445f9fa18d9748e89d196d58320b"
+checksum = "7278a4bf91a64a8e6e82d47202dd38d4e85800a73cf64dea2c6b89c428ad2c22"
 dependencies = [
  "oxtel-sdk",
 ]
 
 [[package]]
 name = "oxtel-rmcp"
-version = "0.3.1"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d0ca556adf2a08b1fe5a136bcd24425c14951280b72090ba0a26e1b01927a1fc"
+checksum = "5b20d7481a00c6d8a9529514f273c7b824fbb00ad75004566a969bcfda699766"
 dependencies = [
  "http",
  "metrics",
@@ -2783,9 +2749,9 @@ dependencies = [
 
 [[package]]
 name = "oxtel-sdk"
-version = "0.3.1"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe8cfc54dfbb5fac2fe5f4b7716292c3e4637575ca4ffc072f606c08f03faec2"
+checksum = "cf5c331673cf4f58ef2522377daac5f37cd7be8b35bd55402119bbc7f6b1892c"
 dependencies = [
  "fastrand",
  "http",
@@ -2798,9 +2764,9 @@ dependencies = [
 
 [[package]]
 name = "oxtel-sql"
-version = "0.3.1"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc3690cee450db843722a46d534262b73d1d2110e79ff25f3bf706410b778058"
+checksum = "8fabf3f28a3d901f87915e3e7f73e39ae604bf83457a2c460a380c6f77a718ec"
 dependencies = [
  "deadpool-postgres",
  "metrics",
@@ -2811,9 +2777,9 @@ dependencies = [
 
 [[package]]
 name = "oxtel-tower"
-version = "0.3.1"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "26500aa998f1b3cde55ea243a0b46c8fc8c477de744bf0f5f0cd5c510969442e"
+checksum = "75310eec1fd24508a927ee2b55e3fa030183e240edf1fa8123a7a835df91ddce"
 dependencies = [
  "axum",
  "http",
@@ -3089,7 +3055,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b570b25f7617e43d59005d0990ccb79e950a423952cea19671b7a876da390adf"
 dependencies = [
  "anyhow",
- "itertools 0.12.1",
+ "itertools 0.14.0",
  "proc-macro2",
  "quote",
  "syn 2.0.117",
@@ -3521,38 +3487,45 @@ dependencies = [
 
 [[package]]
 name = "rmcp"
-version = "1.6.0"
+version = "3.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e12ca9067b5ebfbd5b3fcdc4acfceb81aa7d5ab2a879dff7cb75d22434276aad"
+checksum = "cd5a841e76c67fd1268613d8117baaf6b021019b07bc152b2dca77865865fc2d"
 dependencies = [
- "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "futures",
+ "indexmap 2.14.0",
+ "jiff 1.0.3",
+ "libc",
  "pastey",
+ "percent-encoding",
  "pin-project-lite",
  "rmcp-macros",
  "schemars 1.2.1",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
  "thiserror 2.0.18",
  "tokio",
  "tokio-stream",
  "tokio-util",
  "tracing",
+ "unicode-general-category",
+ "unicode-normalization",
+ "uuid",
 ]
 
 [[package]]
 name = "rmcp-macros"
-version = "1.6.0"
+version = "3.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7caa6743cc0888e433105fe1bc551a7f607940b126a37bc97b478e86064627eb"
+checksum = "770b1a7541a18229dcd4a79c60ef01b0ac44b6559cc93bb1b379df1eaf6cffa4"
 dependencies = [
- "darling 0.23.0",
+ "darling",
  "proc-macro2",
  "quote",
  "serde_json",
- "syn 2.0.117",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -3849,7 +3822,7 @@ version = "3.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cff15a7c864bbec77d9586ca6822bc7c369bdf19e9243134a62b0b51ce26b31f"
 dependencies = [
- "darling 0.24.1",
+ "darling",
  "proc-macro2",
  "quote",
  "syn 3.0.10",
@@ -4544,6 +4517,12 @@ name = "unicode-bidi"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5c1cb5db39152898a79168971543b1cb5020dff7fe43c8dc468b0885f5e29df5"
+
+[[package]]
+name = "unicode-general-category"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b993bddc193ae5bd0d623b49ec06ac3e9312875fdae725a975c51db1cc1677f"
 
 [[package]]
 name = "unicode-ident"

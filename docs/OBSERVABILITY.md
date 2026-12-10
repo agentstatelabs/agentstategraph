@@ -70,7 +70,7 @@ Requests the Host check refuses are logged and counted too: the observability la
 
 ### MCP
 
-Each request and notification gets a span named `{mcp.method.name} {target}`, such as `tools/call agentstategraph_commit_spec`. It continues the client's trace when `params._meta` carries `traceparent`, over stdio as well as HTTP.
+Each request and notification gets a span named `{mcp.method.name} {target}`, such as `tools/call agentstategraph_commit_spec`. It continues the client's trace when `params._meta` carries `traceparent`, over stdio as well as HTTP, and otherwise starts a trace of its own.
 
 | Attribute | Notes |
 |---|---|
@@ -86,7 +86,7 @@ Each request and notification gets a span named `{mcp.method.name} {target}`, su
 | `mcp.server.operation.duration` | histogram, `s` | `mcp.method.name`, `gen_ai.tool.name`, `gen_ai.operation.name`, `gen_ai.prompt.name`, `mcp.protocol.version`, `network.transport`, `error.type`, `rpc.response.status_code` |
 | `mcp.server.session.duration` | histogram, `s` | `mcp.protocol.version`, `network.transport` |
 
-A tool that fails answers with an error result (`isError`), which is what the span and the metric count. Its text starts `Error [code]: …`, `Error: …` for a bad argument, or `{"error": …}` from the taint and policy-signing tools. `agentstategraph_commit_spec` refused by policy, or by the fail-safe, answers its Decision JSON as an error result too.
+A tool that fails answers with an error result (`isError`), which is what the span and the metric count. Its text starts `Error [code]: …`, `Error: …` for a bad argument, or `{"error": …}` from the taint and policy-signing tools. Arguments that don't fit the tool's input schema, such as a missing required field, get an error result too, starting `failed to deserialize parameters: …`. `agentstategraph_commit_spec` refused by policy, or by the fail-safe, answers its Decision JSON as an error result too.
 
 Tool arguments and results are never recorded.
 

@@ -44,7 +44,7 @@ tokio = { version = "1", features = ["rt"], optional = true }
 # when TEST_DATABASE_URL is set.
 agentstategraph-storage = { workspace = true, features = ["sqlite", "memory", "postgres"] }
 # tests/telemetry.rs records the repository's spans and metrics in memory.
-oxtel-sdk = "0.3"
+oxtel-sdk = "0.4"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 # tests/async_repo.rs drives AsyncRepository on a tokio runtime.
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
