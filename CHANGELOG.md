@@ -7,6 +7,10 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [v1.11.0] — 2026-12-09
+
+The MCP server moves to rmcp 3 and oxtel 0.4, and Claude Code loads its tools again. The same 83 tools give the same results; a call whose arguments don't fit now answers an error the model can read and retry. The storage crate's `oxtel_sql` re-export is oxtel-sql 0.4, so a Rust program that uses it moves to oxtel 0.4 too. There's no storage or binding change: SQLite stays at schema 4 and Postgres at 11.
+
 ### Changed
 - **The MCP server is on rmcp 3 and oxtel 0.4.** `agentstategraph-mcp` moves from rmcp 1 to rmcp 3 (3.12 in the lockfile) and from oxtel 0.3 to 0.4, together, since oxtel-rmcp 0.4 wraps rmcp 3's own types. The core crates' `oxtel-sdk` dev-dependency and `agentstategraph-storage`'s optional `oxtel-sql` move to 0.4 too, so the storage crate's `oxtel_sql` re-export is oxtel-sql 0.4. The same 83 tools answer the same results. What rmcp 3 and oxtel 0.4 change, as a client sees it:
   - Tool arguments that don't fit the input schema, such as a missing required field, answer an error result (`isError`) with the same text, `failed to deserialize parameters: …`, rather than a JSON-RPC `-32602` error, as MCP 2025-11-25 asks, so the model can read it and retry. An unknown tool is still `-32602`.
